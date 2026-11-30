@@ -1,0 +1,64 @@
+# kern-skills
+
+Agent Skills for GPU kernel development on [`kern`](https://github.com/pegainfer-project/kern)
+and the `kern-xx` model repositories.
+
+## Skills
+
+| Skill | Use it for | Source |
+| --- | --- | --- |
+| `gpu-roofline` | Practical GPU ceilings and speed-of-light scoring. | Vendored (`gpu-roofline/`). |
+| `KernelWiki` | Blackwell/Hopper kernel techniques and PR references. | `mit-han-lab/KernelWiki` (submodule). |
+| `ncu-report-skill` | Nsight Compute collection, metrics, stalls, timelines. | `mit-han-lab/ncu-report-skill` (submodule). |
+
+## Install
+
+Skill directories per harness:
+
+- Claude Code — `~/.claude/skills`
+- Codex CLI — `~/.agents/skills`
+- Antigravity CLI — `~/.gemini/skills`
+
+```bash
+git clone --recurse-submodules git@github.com:pegainfer-project/kern-skills.git ~/kern-skills
+
+repo=~/kern-skills
+for harness in ~/.claude ~/.agents ~/.gemini; do
+  mkdir -p "$harness/skills"
+  for skill in gpu-roofline KernelWiki ncu-report-skill; do
+    target="$harness/skills/$skill"
+    if [ -e "$target" ] && [ ! -L "$target" ]; then
+      echo "skip $target: remove the existing copy first"
+      continue
+    fi
+    ln -sfn "$repo/$skill" "$target"
+  done
+done
+```
+
+Verify with `ls -l ~/.claude/skills`. If a harness does not follow symlinks,
+copy the skill directories instead:
+
+```bash
+repo=~/kern-skills
+for harness in ~/.claude ~/.agents ~/.gemini; do
+  for skill in gpu-roofline KernelWiki ncu-report-skill; do
+    mkdir -p "$harness/skills/$skill"
+    rsync -a --exclude .git "$repo/$skill/" "$harness/skills/$skill/"
+  done
+done
+```
+
+## Update
+
+```bash
+git -C ~/kern-skills pull --ff-only
+git -C ~/kern-skills submodule update --init --recursive
+```
+
+Symlinked installs follow automatically; copied installs must be re-copied.
+
+## Notes
+
+- `gpu-roofline/README.md` lists its optional external tools.
+- `git -C ~/kern-skills submodule status` shows the pinned commits.
