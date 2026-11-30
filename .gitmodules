@@ -1,0 +1,6 @@
+[submodule "KernelWiki"]
+	path = KernelWiki
+	url = https://github.com/mit-han-lab/KernelWiki.git
+[submodule "ncu-report-skill"]
+	path = ncu-report-skill
+	url = https://github.com/mit-han-lab/ncu-report-skill.git
