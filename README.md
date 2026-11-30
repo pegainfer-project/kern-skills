@@ -60,5 +60,6 @@ Symlinked installs follow automatically; copied installs must be re-copied.
 
 ## Notes
 
-- `gpu-roofline/README.md` lists its optional external tools.
+- Before using `gpu-roofline`, see its [README](gpu-roofline/README.md) for
+  optional installs (`nvbandwidth`, `cutlass_profiler`, `nccl-tests`).
 - `git -C ~/kern-skills submodule status` shows the pinned commits.

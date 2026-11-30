@@ -92,9 +92,8 @@ installing them enriches specific ceilings automatically on the next calibration
 
 ## Installing Optional External Tools
 
-NVIDIA does not ship general `apt`/`pip` packages for these three tools; build from
-source and place the binaries on `PATH` (some `nvcr.io/nvidia/pytorch` NGC images
-already bundle `nccl-tests`).
+Build these from source and place the binaries on `PATH` (some
+`nvcr.io/nvidia/pytorch` NGC images already bundle `nccl-tests`).
 
 ### 1. `nvbandwidth` (~15 seconds to build)
 
@@ -120,11 +119,18 @@ sudo cp build/tools/profiler/cutlass_profiler /usr/local/bin/
 
 ### 3. `nccl-tests` (~15 seconds to build; requires NCCL headers/libs)
 
+On Debian/Ubuntu, `apt` installs NCCL directly under `/usr` — headers at
+`/usr/include/nccl.h`, libraries in `/usr/lib/<arch>-linux-gnu/` — so
+`NCCL_HOME=/usr`:
+
 ```bash
+sudo apt-get update && sudo apt-get install -y libnccl2 libnccl-dev
 git clone https://github.com/NVIDIA/nccl-tests.git && cd nccl-tests
 make CUDA_HOME=/usr/local/cuda NCCL_HOME=/usr -j$(nproc)
 sudo cp build/all_reduce_perf build/alltoall_perf /usr/local/bin/
 ```
+
+Verify with `all_reduce_perf -b 8 -e 128M -f 2 -g <GPU count>`.
 
 ## Supported Input Formats
 
