@@ -8,6 +8,7 @@ and the `kern-xx` model repositories.
 | Skill | Use it for | Source |
 | --- | --- | --- |
 | `gpu-roofline` | Practical GPU ceilings and speed-of-light scoring. | Vendored (`gpu-roofline/`). |
+| `kern-bringup` | Model bringup inside a `kern-<model>` repo (created from [`kern-template`](https://github.com/pegainfer-project/kern-template)). | Vendored (`kern-bringup/`). |
 | `KernelWiki` | Blackwell/Hopper kernel techniques and PR references. | `mit-han-lab/KernelWiki` (submodule). |
 | `ncu-report-skill` | Nsight Compute collection, metrics, stalls, timelines. | `mit-han-lab/ncu-report-skill` (submodule). |
 
@@ -25,7 +26,7 @@ git clone --recurse-submodules git@github.com:pegainfer-project/kern-skills.git 
 repo=~/kern-skills
 for harness in ~/.claude ~/.agents ~/.gemini; do
   mkdir -p "$harness/skills"
-  for skill in gpu-roofline KernelWiki ncu-report-skill; do
+  for skill in gpu-roofline kern-bringup KernelWiki ncu-report-skill; do
     target="$harness/skills/$skill"
     if [ -e "$target" ] && [ ! -L "$target" ]; then
       echo "skip $target: remove the existing copy first"
@@ -42,7 +43,7 @@ copy the skill directories instead:
 ```bash
 repo=~/kern-skills
 for harness in ~/.claude ~/.agents ~/.gemini; do
-  for skill in gpu-roofline KernelWiki ncu-report-skill; do
+  for skill in gpu-roofline kern-bringup KernelWiki ncu-report-skill; do
     mkdir -p "$harness/skills/$skill"
     rsync -a --exclude .git "$repo/$skill/" "$harness/skills/$skill/"
   done
@@ -62,4 +63,6 @@ Symlinked installs follow automatically; copied installs must be re-copied.
 
 - Before using `gpu-roofline`, see its [README](gpu-roofline/README.md) for
   optional installs (`nvbandwidth`, `cutlass_profiler`, `nccl-tests`).
+- Before using `kern-bringup`, see its [README](kern-bringup/README.md) for
+  required tools (`kern`, `kern-serve`, CUDA Toolkit, `lm-eval`).
 - `git -C ~/kern-skills submodule status` shows the pinned commits.
