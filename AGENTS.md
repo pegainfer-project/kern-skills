@@ -5,7 +5,7 @@ Every skill is a self-contained `<skill-name>/SKILL.md` at the repository root.
 
 ## Layout
 
-- `gpu-roofline/`, `kern-bringup/` — vendored; edit and commit them here.
+- `gpu-roofline/`, `kern-bringup/`, `kern-optimize/` — vendored; edit and commit them here.
 - `KernelWiki/`, `ncu-report-skill/` — git submodules; do not commit changes
   inside them. Move a pin with `git submodule update --remote <name>`, then
   commit the gitlink.
