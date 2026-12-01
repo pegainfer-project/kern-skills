@@ -86,7 +86,7 @@ installing them enriches specific ceilings automatically on the next calibration
 
 | External Tool | When Present on `PATH` | When Absent (Built-in Fallback) | When Worth Installing |
 | :--- | :--- | :--- | :--- |
-| **`cutlass_profiler`** | Sweeps practical GEMM TFLOPS per `(dtype, M)` and merges `max(cuBLASLt, CUTLASS)` into `gemm_sol_tflops`. | **`gemm_bench.cu` (`cuBLASLt`)** sweeps `M=16..8192` for BF16, FP16, and (SM89+) FP8 automatically. Unswept dtypes (e.g., NVFP4) can use `compute_fallback_tflops` in `hw_profile.json` (scaled by measured TDP clock ratio, flagged `CLOSED*`). | When tuning **NVFP4** or **MoE `grouped_gemm`** where CUTLASS beats `cuBLASLt` heuristics. |
+| **`cutlass_profiler`** | Sweeps practical GEMM TFLOPS per `(dtype, M)` and merges `max(cuBLASLt, CUTLASS)` into `gemm_sol_tflops` (opt-in `nvfp4` via `--dtypes ...,nvfp4`). | **`gemm_bench.cu` (`cuBLASLt`)** sweeps `M=16..8192` for BF16, FP16, and (SM89+) FP8 automatically. Unswept dtypes (e.g., NVFP4) can use `compute_fallback_tflops` in `hw_profile.json` (scaled by measured TDP clock ratio, flagged `CLOSED*`). | When tuning **NVFP4** or **MoE `grouped_gemm`** where CUTLASS beats `cuBLASLt` heuristics (DGX Spark GB10: build with `121a`; see below). |
 | **`nvbandwidth`** | Records Copy Engine `D2D`, `H2D`, and `D2H` bandwidth under `nvbandwidth_gbps`. | **`bw_bench.cu`** directly measures 6 cold-L2 HBM R/W ratios (`0R/100W` store/`memset` through `100R/0W`) plus working-set decay—strictly finer than `nvbandwidth` for GPU kernel rooflines. | When you also need **PCIe H2D/D2H** or **NVLink P2P** interconnect ceilings. |
 | **`nccl-tests`** (`all_reduce_perf`) | When `--nccl-gpus N` (`N > 1`) is passed, sweeps 4 KB..256 MB and fits collective `alpha_us` and `beta_busbw_gbps`. | Skipped cleanly (`nccl_allreduce: {}`). Single-GPU workloads are unaffected; multi-GPU users can manually fill `alpha_us` / `beta_busbw_gbps` in `hw_profile.json`. | Multi-GPU **EP / TP / PP** models with exposed collective communication ops. |
 
@@ -106,16 +106,72 @@ sudo cp build/nvbandwidth /usr/local/bin/
 
 ### 2. `cutlass_profiler` (pin `-DCUTLASS_NVCC_ARCHS` to avoid hours-long builds)
 
+CUTLASS **4.2+** is required for Blackwell SM121 (DGX Spark GB10); CUDA **13.0+**
+is required on that machine. Build only the profiler target, pinned to one arch:
+
 ```bash
-git clone https://github.com/NVIDIA/cutlass.git && cd cutlass
-# Set arch to match your GPU: e.g. 86 (RTX 3090), 90a (H100), 100a / 103a (Blackwell)
+git clone --depth 1 --branch v4.8.1 https://github.com/NVIDIA/cutlass.git && cd cutlass
+
+# DGX Spark GB10 (SM121) uses 121a. Other targets:
+#   86 (RTX 3090/A10), 89 (RTX 40x0/L40), 90a (H100/H200),
+#   100a (B200), 103a (B300), 120a (RTX 50x0)
+# SM100a/SM103a use tcgen05/2-SM MMA and cannot run on SM121.
 cmake -B build \
-  -DCUTLASS_NVCC_ARCHS=100a \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCUTLASS_NVCC_ARCHS=121a \
   -DCUTLASS_ENABLE_TESTS=OFF \
-  -DCUTLASS_UNITY_BUILD_ENABLED=ON
-cmake --build build --target cutlass_profiler -j$(nproc)
-sudo cp build/tools/profiler/cutlass_profiler /usr/local/bin/
+  -DCUTLASS_ENABLE_EXAMPLES=OFF \
+  -DCUTLASS_BUILD_STATIC_LIBS=OFF \
+  -DCUTLASS_LIBRARY_OPERATIONS=gemm \
+  -DCUTLASS_LIBRARY_KERNELS='*sm120*128x128x128*,*gemm_bf16*align8*,*gemm_f16*align8*'
+cmake --build build --target cutlass_profiler -j16
 ```
+
+`cmake --install` installs the binary plus the per-kernel shared libraries it
+links against (copying only `cutlass_profiler` leaves the `.so` files behind).
+Choose a system-wide or per-user prefix:
+
+```bash
+# System-wide (sudo; /usr/local/lib is in the loader config on Debian/Ubuntu)
+sudo cmake --install build --prefix /usr/local
+sudo ldconfig  # CUTLASS 4.8.1 installs a literal `$$ORIGIN` RUNPATH
+cutlass_profiler --version
+
+# Per-user, no sudo (example prefix: ~/opt/cutlass)
+cmake --install build --prefix "$HOME/opt/cutlass"
+export LD_LIBRARY_PATH="$HOME/opt/cutlass/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PATH="$HOME/opt/cutlass/bin:$PATH"
+cutlass_profiler --version
+```
+
+For the per-user install, keep the two `export` lines in your shell profile (or
+a wrapper script); `calibrate_gpu.py` finds the tool via `PATH` and passes the
+environment to its child processes. Copying only the executable into an
+existing `PATH` directory also works if `LD_LIBRARY_PATH` points at all
+`libcutlass*.so` files. `-DCUTLASS_BUILD_STATIC_LIBS=OFF` keeps the install from
+expecting static archives that a profiler-only build does not produce.
+
+**DGX Spark GB10 (SM121).** Use `121a`; plain `121` builds but CUTLASS only
+generates its 3.x SM120/SM121 kernels for suffix-qualified targets, so `121`
+silently drops them (951 vs 1,561 generated kernels on CUTLASS 4.8.1).
+CUTLASS 4.8.1's default single-arch build also generates invalid small-N
+block-scaled SM120 variants that fail to compile, and with no
+`-DCUTLASS_LIBRARY_KERNELS` filter it emits only the first (small-N) tile of
+each block-scaled schedule. The filter above keeps the useful large-tile
+FP4/FP8 kernels plus the BF16/FP16 kernels that `calibrate_gpu.py` uses; on a
+20-core GB10 it builds in about 37 minutes at `-j16` and peaks at ~30 GB RAM.
+For other GPUs, replace `121a` with the target arch and drop the two
+`CUTLASS_LIBRARY_*` lines to build the full profiler.
+
+`calibrate_gpu.py` probes only `--operation=Gemm` for the default dtypes
+(`bf16`, `f16`, `fp8`) and wildcards the C/D layout because kernel families
+differ (the SM80-class kernels here expose column-major C/D). On GB10 the
+BF16/FP16 rows come from those CUTLASS kernels at small/medium M, while
+cuBLASLt keeps the large-M peak; the FP8 row falls back to cuBLASLt because
+SM121 has no plain FP8 `Gemm` kernel. NVFP4 is opt-in: pass
+`--dtypes bf16,fp16,fp8,nvfp4` and the probe uses
+`--operation=block_scaled_gemm --A=fe2m1:row --B=fe2m1:column`, merging the
+measured FP4 TFLOPS into `gemm_sol_tflops.nvfp4`.
 
 ### 3. `nccl-tests` (~15 seconds to build; requires NCCL headers/libs)
 
