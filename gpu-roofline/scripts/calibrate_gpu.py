@@ -4,7 +4,7 @@
 Runs isolated child processes with cold L2 flush to measure:
   1. Practical HBM bandwidth across R/W ratios (0R/100W .. 100R/0W) & L2 sweep
   2. Practical Tensor Core GEMM TFLOPS across M shapes via built-in cuBLASLt
-     (BF16, FP16, and FP8 on SM89+), optionally augmented with cutlass_profiler
+     (BF16, FP16, FP8 on SM89+) and optionally cutlass_profiler (adds NVFP4)
   3. CUDA Graph node / launch overhead, gather MIO/HBM ceilings, and sustained
      Tensor Core TDP SM clock
   4. Optional nvbandwidth (H2D/D2H/P2P) and nccl-tests (AllReduce alpha-beta)
@@ -124,26 +124,34 @@ def probe_cutlass(
     k: int,
     dtypes: list[str],
 ) -> dict:
+    # dtype -> (operation, A element, B element, C/D element, accumulator).
+    # C/D is None for block-scaled ops: the kernel supplies them.
     dtype_map = {
-        "bf16": ("bf16", "bf16", "bf16", "f32"),
-        "fp16": ("f16", "f16", "f16", "f32"),
-        "fp8": ("fe4m3", "fe4m3", "bf16", "f32"),
+        "bf16": ("Gemm", "bf16", "bf16", "bf16", "f32"),
+        "fp16": ("Gemm", "f16", "f16", "f16", "f32"),
+        "fp8": ("Gemm", "fe4m3", "fe4m3", "bf16", "f32"),
+        "nvfp4": ("block_scaled_gemm", "fe2m1", "fe2m1", None, None),
     }
     results: dict[str, dict[str, list[dict]]] = {}
     for dt in dtypes:
         if dt not in dtype_map:
             continue
-        ta, tb, tc, acc = dtype_map[dt]
+        op, ta, tb, tc, acc = dtype_map[dt]
         rows = []
         for m in m_list:
             cmd = [
                 profiler,
-                "--operation=Gemm",
+                f"--operation={op}",
                 f"--A={ta}:row",
                 f"--B={tb}:column",
-                f"--C={tc}:row",
-                f"--D={tc}:row",
-                f"--accumulator-type={acc}",
+            ]
+            if tc:
+                # C/D layout differs between CUTLASS 2.x and 3.x kernel families
+                # (e.g. SM80-class kernels on SM121 expose column-major C/D).
+                cmd += [f"--C={tc}:*", f"--D={tc}:*"]
+            if acc:
+                cmd += [f"--accumulator-type={acc}"]
+            cmd += [
                 f"--m={m}",
                 f"--n={n}",
                 f"--k={k}",
@@ -152,11 +160,18 @@ def probe_cutlass(
                 "--profiling-iterations=20",
                 "--sleep-duration=0",
             ]
-            r = run(cmd, timeout=180, env=env)
+            try:
+                r = run(cmd, timeout=180, env=env)
+            except (subprocess.TimeoutExpired, OSError):
+                continue
             best_gflops = 0.0
             best_op = ""
             if r.returncode == 0:
-                csv_lines = [ln for ln in r.stdout.splitlines() if "," in ln]
+                stdout = r.stdout
+                marker = stdout.find("CSV Results:")
+                if marker >= 0:
+                    stdout = stdout[marker:]
+                csv_lines = [ln for ln in stdout.splitlines() if "," in ln]
                 if len(csv_lines) >= 2:
                     reader = csv.DictReader(io.StringIO("\n".join(csv_lines)))
                     for row in reader:
@@ -245,7 +260,11 @@ def main() -> int:
     ap.add_argument("--skip-cutlass", action="store_true", help="Skip cutlass_profiler even if installed")
     ap.add_argument("--gemm-m", default="16,32,64,128,256,512,2048,8192", help="Comma-separated M sweep")
     ap.add_argument("--gemm-nk", default="4096,4096", help="N,K dimensions for GEMM sweep")
-    ap.add_argument("--dtypes", default="bf16,fp16,fp8", help="Comma-separated dtypes for cutlass_profiler")
+    ap.add_argument(
+        "--dtypes",
+        default="bf16,fp16,fp8",
+        help="Comma-separated cutlass_profiler dtypes (bf16, fp16, fp8, nvfp4)",
+    )
     ap.add_argument("--nccl-gpus", type=int, default=0, help="Run nccl-tests all_reduce_perf over N GPUs if > 1")
     args = ap.parse_args()
 
