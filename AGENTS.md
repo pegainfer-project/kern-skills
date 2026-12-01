@@ -27,5 +27,5 @@ Example: `chore: add gpu-roofline skill`
 ## Installation
 
 Installs are user-level (`~/.claude/skills`, `~/.agents/skills`,
-`~/.gemini/skills`); see `README.md`. This repository is the source of truth:
+`~/.gemini/config/skills`); see `README.md`. This repository is the source of truth:
 edit skills here, never an installed copy.

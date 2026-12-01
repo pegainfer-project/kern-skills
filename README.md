@@ -19,13 +19,13 @@ Skill directories per harness:
 
 - Claude Code — `~/.claude/skills`
 - Codex CLI — `~/.agents/skills`
-- Antigravity CLI — `~/.gemini/skills`
+- Antigravity CLI — `~/.gemini/config/skills`
 
 ```bash
 git clone --recurse-submodules git@github.com:pegainfer-project/kern-skills.git ~/kern-skills
 
 repo=~/kern-skills
-for harness in ~/.claude ~/.agents ~/.gemini; do
+for harness in ~/.claude ~/.agents ~/.gemini/config; do
   mkdir -p "$harness/skills"
   for skill in gpu-roofline kern-bringup kern-optimize KernelWiki ncu-report-skill; do
     target="$harness/skills/$skill"
@@ -43,7 +43,7 @@ copy the skill directories instead:
 
 ```bash
 repo=~/kern-skills
-for harness in ~/.claude ~/.agents ~/.gemini; do
+for harness in ~/.claude ~/.agents ~/.gemini/config; do
   for skill in gpu-roofline kern-bringup kern-optimize KernelWiki ncu-report-skill; do
     mkdir -p "$harness/skills/$skill"
     rsync -a --exclude .git "$repo/$skill/" "$harness/skills/$skill/"

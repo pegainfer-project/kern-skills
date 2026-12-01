@@ -44,7 +44,7 @@ Clone directly into your coding agent's skills directory:
 | :--- | :--- | :--- |
 | **Claude Code** | `~/.claude/skills/gpu-roofline` | `<repo>/.claude/skills/gpu-roofline` |
 | **OpenAI Codex CLI** | `~/.agents/skills/gpu-roofline` | `<repo>/.agents/skills/gpu-roofline` |
-| **Antigravity** | `~/.gemini/skills/gpu-roofline` | `<repo>/.agents/skills/gpu-roofline` |
+| **Antigravity** | `~/.gemini/config/skills/gpu-roofline` | `<repo>/.agents/skills/gpu-roofline` |
 
 ```bash
 # Claude Code
@@ -58,9 +58,9 @@ git clone git@github.com:tianyuxbear/gpu-roofline.git \
   ~/.agents/skills/gpu-roofline
 
 # Antigravity
-mkdir -p ~/.gemini/skills
+mkdir -p ~/.gemini/config/skills
 git clone git@github.com:tianyuxbear/gpu-roofline.git \
-  ~/.gemini/skills/gpu-roofline
+  ~/.gemini/config/skills/gpu-roofline
 ```
 
 To update later, run `git -C <install-dir> pull`. For project-scoped installation,
