@@ -18,6 +18,7 @@ kern-bringup/
 ├── SKILL.md                           # Phased bringup workflow and debugging ladder
 └── references/
     ├── cubin_extraction.md            # 4-tier cubin & ABI extraction recipes (NVCC, Triton, CuTe DSL, CUPTI)
+    ├── kern-bitlesson.md              # Known upstream kern CLI/runtime quirks & temporary workarounds
     ├── manifest_v7_checklist.md       # kern schema v7 & serving protocol checklist
     └── verification_gates.md          # Level 0 (unit) -> Level 1 (invariants) -> Level 2 (Model Card)
 ```

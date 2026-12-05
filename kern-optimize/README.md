@@ -80,6 +80,7 @@ kern-optimize/
 ├── references/
 │   ├── state_schema.md            # `.kern/optimize/` directory and JSON/JSONL schemas
 │   ├── cubin_extraction.md        # 4-tier cubin & ABI extraction recipes (NVCC, Triton, CuTe DSL, CUPTI)
+│   ├── kern-bitlesson.md          # Known upstream kern CLI/runtime quirks & temporary workarounds
 │   └── manifest_v7_checklist.md   # kern schema v7 contract (`when`, `pdl`, `cluster`, `shared_mem`, `tensormap`)
 └── scripts/
     ├── optctl.py                  # Atomic state machine CLI (init/status/spawn/submit/land/wait)

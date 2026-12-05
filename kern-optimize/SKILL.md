@@ -183,6 +183,9 @@ Repeat until budget ends, all high-headroom ops hit `CLOSED`, or the user stops:
    - **Post-Phase-2 invariant sync**: After landing new shape-dispatch or tile
      boundaries, re-run `tests/unit/` and `tests/invariants/` and update any
      stale bit-exact cross-tile assertions while preserving strict top-1 checks.
+   - **Known upstream `kern` quirks**: See
+     [references/kern-bitlesson.md](./references/kern-bitlesson.md) for
+     temporary workarounds to known upstream CLI/runtime issues.
 
 ---
 

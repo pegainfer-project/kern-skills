@@ -152,6 +152,9 @@ invariance. Fix every failure before Phase 5.
 
 ## Debugging Ladder (When Level 1 or Level 2 Fails)
 
+> For known upstream `kern` CLI/runtime quirks and temporary workarounds, see
+> [references/kern-bitlesson.md](./references/kern-bitlesson.md).
+
 1. Dump per-layer activations with `kern run --probe-dir .kern/bringup/probe
    --probe-labels <labels> --probe-steps 1` to locate the first NaN, Inf, or
    norm explosion.
