@@ -85,7 +85,7 @@ kern-optimize/
     ├── optctl.py                  # Atomic state machine CLI (init/status/spawn/submit/land/wait)
     ├── worker_supervisor.py       # Thin `hmz` supervisor with dynamic prompts & quota detection
     ├── gpu_lock.py                # Read-only flock(2) sandbox-safe GPU lease & telemetry helper
-    └── eval_gate.py               # Thermal-prewarmed ABBA, guard, +candidate `kern test`, e2e-logits
+    └── eval_gate.py               # Thermal-prewarmed ABBA, guard, `kern test`, e2e-logits guardrails
 ```
 
 ## Key Engineering Guarantees
@@ -100,5 +100,8 @@ kern-optimize/
 3. **No moving-baseline traps**: Each lane compares locally against its immutable
    `bundles/<base_sha>`, while `land` runs authoritative ABBA + guard +
    `e2e-logits` against current `main` and the frozen `smoke_reference.parquet`.
-4. **Thermal hygiene**: `eval_gate.py ab` pre-warms the GPU before Pair 1,
-   interleaves ABBA, enforces pair sign agreement, and flags SM clock drift.
+4. **Thermal & measurement hygiene**: `eval_gate.py ab` verifies no external GPU
+   compute processes are running, pre-warms the GPU before Pair 1, interleaves
+   ABBA, enforces pair sign agreement, and flags SM clock drift. All `land`
+   diagnostic logs (`check.log`, `ab_verdict.json`, `e2e.log`) are archived
+   under `.kern/optimize/logs/`.

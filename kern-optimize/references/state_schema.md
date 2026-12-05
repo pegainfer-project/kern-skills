@@ -21,6 +21,7 @@ No orchestrator memory is kept solely in an LLM context window.
 ├── bundles/
 │   ├── <sha12>/                 # Immutable build & bench artifacts (model.json, kernels/, bench.json)
 │   └── current -> <sha12>       # POSIX atomic symlink to latest landed main bundle
+├── logs/                        # Archived per-submission land logs (`<sub_id>_{check,ab_verdict,e2e}.*`)
 ├── land_tmp/                    # Ephemeral scratch worktrees for `optctl.py land`
 └── lanes/
     └── <lane>/
@@ -49,7 +50,8 @@ No orchestrator memory is kept solely in an LLM context window.
 - `lanes`: map `<lane_name>` -> `{branch, op_scope, base_sha, last_seen_sha, last_landed_sha, status, tmux_window, pid, turns, idle_turns, created_at}`
   - `last_landed_sha` tracks the lane's most recently landed commit so subsequent submissions apply only incremental commits (`cherry-pick -n <last_landed_sha>..<cand_sha>`) without self-conflicting against prior squashed landings.
   - Lane `status` values: `"running" | "interrupted" | "paused_quota" | "paused" | "closed" | "retired" | "budget_done"`
-- `decisions`: map `<candidate_sha>` -> `{submission_id, lane, verdict ("landed"|"rejected"), against_main_sha, new_main_sha, delta_pct, guard_max_pct, kl_mean, reason, evaluated_at}`
+- `decisions`: map `<candidate_sha>` -> `{submission_id, lane, verdict ("landed"|"rejected"), against_main_sha, new_main_sha, delta_pct, guard_max_pct, kl_mean, e2e, reason, evaluated_at}`
+  - Optional `[eval]` keys in `config.toml` control Phase 2 accuracy guardrails and gate ordering: `e2e_first` (`bool`), `kl_limit` (`float`), `median_kl_limit` (`float`), `max_regret_05` / `max_regret_10` / `max_regret_20` (`int`). Pass `optctl.py land --retry --submission <id|sha>` to re-evaluate an already-decided submission.
 
 ### 2. `queue.jsonl` (1 JSON object per line)
 ```json

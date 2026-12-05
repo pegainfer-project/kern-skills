@@ -37,7 +37,9 @@ Parsing is strict (`deny_unknown_fields`, duplicate object keys rejected).
 - `modules`: `{"<mod>": {"source": "<filename-or-url>", "sha256": "<64-hex>"}}`
   - **`sha256` is the sole runtime identity**; SM arch is not in the manifest
     and is enforced by the CUDA driver on `cuModuleLoad`.
-  - Local `--kernels <dir>` hashes all `*.cubin` files in `<dir>`.
+  - Local `--kernels <dir>` hashes all `*.cubin` files in `<dir>` and is
+    repeatable (`--kernels <dir1> --kernels <dir2>`) to resolve cubins across
+    multiple directories.
 - `ops`:
   - `params`: typed ABI (`"in|out|inout buffer<dtype>"`, `"in|out|inout state"`,
     `"i32"|"i64"|"f32"|"u8"`, `"bytes<n>"`).
@@ -54,14 +56,20 @@ Parsing is strict (`deny_unknown_fields`, duplicate object keys rejected).
 
 ## Common Pitfalls
 
-1. **Serving protocol requirements**: `kern verify` always runs `Protocol::check`.
-   A valid serving manifest must declare both `axis: rows` and `axis: groups`
-   vars, required `fill` buffers (`token`, `position`, `slot`, `seq_len`,
-   `tokens`), and matching `batch` programs (`prefill`, `decode`).
-2. **Weight `bind` & transposes**: Every `weight` / `source` buffer must bind at
+1. **Serving protocol requirements**: `kern verify` always runs `Protocol::check`
+   and rejects uncalled ops. A valid serving manifest must declare both
+   `axis: rows` and `axis: groups` vars, required `fill` buffers (`token`,
+   `position`, `slot`, `seq_len`, `tokens`), explicit sampling `fill` buffers
+   (`temperature`, `top_k`, `top_p`, `min_p`, `seed`) for non-greedy sampling,
+   and matching `batch` programs (`prefill`, `decode`).
+2. **Per-sequence `line_table` layout**: `line_table` (`[lines, max_seqs]`)
+   keeps static column stride `max_seqs` (never shrinks with dynamic `seqs`),
+   and slot `0` is permanently reserved as the null line — index directly by
+   `slot = line_table[layer * MAX_SEQS + seq]` without `slot - 1`.
+3. **Weight `bind` & transposes**: Every `weight` / `source` buffer must bind at
    least one checkpoint tensor; inspect exact `safetensors` shapes first and use
    a `derive` program for layout transforms.
-3. **Dynamic shared memory > 48 KB**: Declare `shared_mem` explicitly in the
+4. **Dynamic shared memory > 48 KB**: Declare `shared_mem` explicitly in the
    launch so `kern-runtime` sets `MAX_DYNAMIC_SHARED_SIZE_BYTES`.
-4. **Struct alignment & TMA descriptors**: Drive `pack` offsets from a host ABI
+5. **Struct alignment & TMA descriptors**: Drive `pack` offsets from a host ABI
    probe (`*_abi.cu`); 128-byte `tensormap` fields must be 64-byte aligned.

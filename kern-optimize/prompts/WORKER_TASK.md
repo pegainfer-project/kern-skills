@@ -38,8 +38,12 @@ You are an autonomous GPU kernel optimization worker operating inside an isolate
    - Compare your candidate bundle against **your lane's immutable `base_sha`
      bundle** (path listed at the top of `brief.md`) - never against a moving
      mutable directory.
-   - Run fast numerics first: `eval_gate.py check --no-sweep` (uses `+candidate`
-     shim so in-place `.cu` edits are always replayed). If `rc != 0`, fix or revert.
+   - Run fast numerics first: `eval_gate.py check --no-sweep` (passes both base
+     and candidate `--kernels` directories to `kern test`). If `rc != 0`, fix or revert.
+   - For precision-changing hypotheses (e.g., derived low-bit weights or
+     non-bit-exact Tensor Core paths), also self-check against the frozen anchor
+     via `eval_gate.py e2e-smoke` using the campaign's `[eval]` KL/regret
+     guardrails before submitting.
    - Run fast local A/B triage (`eval_gate.py ab --pairs 1` or targeted op timing)
      under `gpu_lock.py`. Keep GPU leases short (1-2 minutes) so peer lanes do
      not starve.
@@ -71,4 +75,15 @@ You are an autonomous GPU kernel optimization worker operating inside an isolate
 - Never modify files outside your lane clone (`<lane>/repo`) except via `optctl.py`
   and your lane's `notes.md`.
 - Always wrap every GPU command (`kern test`, `kern bench`, `ncu`, microbenchmarks)
-  with `gpu_lock.py --lock <main>/.kern/optimize/gpu<id>.lock -- ...`.
+  with `gpu_lock.py --lock <main>/.kern/optimize/gpu<id>.lock -- ...` and put a
+  hard `timeout` on custom microbenchmarks.
+- Kernel hygiene before submitting:
+  - Inspect `ptxas -v` / `build_index.json` to ensure `STACK:0 LOCAL:0` (zero
+    register spills) and `regs * block_threads <= 65536`.
+  - Run one filtered `ncu` check on large-SMEM kernels to catch bank conflicts.
+  - Never call full-warp shuffles (`0xffffffffu`) inside divergent sub-warp
+    branches (prevents warp deadlock).
+  - Validate small-op fusion inside full CUDA Graphs — low-launch-overhead GPUs
+    can regress if aggressive fusion shrinks grid parallelism below SM count.
+  - When L2 reuse pushes measured `%SOL > 100%`, drill into single scenarios
+    and aggregate timings by op family before drawing conclusions.

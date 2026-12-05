@@ -16,21 +16,29 @@ Applies to: **handwritten CUDA**, **DeepGEMM**, **FlashMLA**, **DeepSelect**,
 **FlashInfer (C++ headers)**, **CUTLASS 3.x/4.x**, **FlashKDA**, **vLLM C++**.
 
 ### 1. Reproducible Compilation
-Compile from the repository root with `-Xcicc --orig_src_path_name,<relpath>`
-so `cicc` internal linkage hashes (`_INTERNAL_<hash>_`) do not depend on the
-clone path:
+Compile from the repository root via two-stage `nvcc` compilation (`-ptx` with
+`-Xcicc --orig_src_path_name,<relpath>`, stripping absolute repo-root prefixes
+from PTX `.file` directives so `-lineinfo` stays path-independent, then
+`-cubin` — handled automatically by `kern-template/scripts/build.py`):
 
 ```bash
 nvcc -std=c++20 --expt-relaxed-constexpr -O3 -lineinfo \
-  -arch=sm_120a -cubin -Xptxas=-v \
+  -arch=sm_120a -ptx \
   -Xcicc --orig_src_path_name,source/my_op.cu \
   -I third_party/flashinfer/include \
-  -o build/sm_120a/my_op.cubin source/my_op.cu
+  -o build/sm_120a/my_op.ptx source/my_op.cu
+# strip absolute repo-root prefix from `.file` lines, then:
+nvcc -O3 -lineinfo -arch=sm_120a -cubin -Xptxas=-v \
+  -o build/sm_120a/my_op.cubin build/sm_120a/my_op.ptx
 ```
 
 If an upstream header still triggers PID-dependent `_INTERNAL_` symbols across
-compiles, compile to PTX (`nvcc -ptx`), strip PID suffixes with a deterministic
-regex, and assemble with `nvcc -cubin`.
+compiles, also normalize PID suffixes in the intermediate PTX before `-cubin`.
+
+Always inspect `ptxas -v` / `cuobjdump -res-usage` after compiling: confirm
+`regs * block_threads <= 65536` and `STACK:0 LOCAL:0` on hot kernels. Prefer
+native CUDA Toolkit headers (e.g., `<cuda_fp4.h>`, `<cuda_fp8.h>`) over
+hand-rolled inline PTX for low-bit decoding.
 
 Library-specific notes:
 - **DeepGEMM**: Pass `-DDG_NO_TORCH` and instantiate `.cuh` templates in a thin
@@ -79,11 +87,13 @@ cubin_bytes = compiled.asm["cubin"]
 
 Triton 3.x ABI checklist:
 - Pin `triton` version in `kernels.toml` (`[toolchain].triton`).
+- Put `@triton.jit` kernels in on-disk `.py` files (never stdin/eval strings;
+  Triton relies on `inspect.getsource`).
 - Reject kernels requiring global/profile scratch buffers or `num_ctas != 1`
   unless explicitly wired into the manifest.
 - Record `compiled.metadata.name`, `compiled.metadata.shared`, and Triton's
-  trailing scratch ABI params (e.g., `["i64", "i64"]` on Triton 3.8), verified
-  against `cuFuncGetParamInfo` / `cuobjdump -elf`.
+  trailing scratch ABI params (e.g., `["i64", "i64"]` on Triton 3.8/3.9+),
+  verified against `cuFuncGetParamInfo` / `cuobjdump -elf`.
 
 ---
 

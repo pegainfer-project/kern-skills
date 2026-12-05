@@ -42,7 +42,20 @@ Keep each brief concise (< 50 lines) and concrete:
 2. **Concrete optimization hypotheses**: 2–4 ranked ideas grounded in `KernelWiki`
    / `kern-atlas` / hardware ceilings (e.g., fuse RMSNorm + FP8 quant, widen
    vector loads, swap to CUTLASS/DeepGEMM tile, add `when` shape specialization
-   via `kern bench --candidate`, reduce register spills).
+   via `kern bench --candidate`, reduce register spills). High-ROI patterns to
+   consider:
+   - *Scope-gated prefill paths*: Restrict non-bit-exact prefill kernels to
+     large token counts via `when` so short prompts stay bit-exact while large
+     chunks capture full speedup at minimal KL cost.
+   - *Speculative draft-head quantization*: On speculative/MTP draft heads
+     verified by the target head, load-time derived low-bit weights with fused
+     `argmax` cut draft bandwidth with zero target KL delta.
+   - *Precision-vs-bandwidth trade-offs*: Benchmark dequantize-to-FP16/BF16
+     Tensor Core paths against native block-scaled low-bit MMA on sparse or
+     small-group shapes before committing — dynamic activation quantization and
+     padding can hurt both speed and accuracy.
+   - *Numerical stability*: Avoid narrow-exponent FP16 accumulators in strongly
+     decaying recurrences or long reductions; preserve FP32 exponent range.
 3. **Explicit out-of-scope boundary**: list ops owned by sibling lanes so workers
    do not duplicate effort or cause conflicts.
 4. **Stop condition**: exact `%SOL` or ms target at which the worker should call

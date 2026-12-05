@@ -116,17 +116,24 @@ Repeat until budget ends, all high-headroom ops hit `CLOSED`, or the user stops:
      1. Applies incremental lane commits (`last_landed_sha..cand_sha`) onto
         latest `main` and initializes local submodules.
      2. Builds an immutable candidate bundle (`build_cmd` + `gen_cmd`).
-     3. Runs `kern test` (`+candidate` shim) vs current `main`.
-     4. Runs thermal-prewarmed ABBA `kern bench` (`pairs=2`, pair sign-agreement
-        and SM clock-drift checks) + `guard.toml`.
-     5. Runs `kern test e2e-logits` vs immutable `smoke_reference.parquet`.
-     6. On **PASS**: commits squash, fast-forwards `main`, atomically swaps
+     3. Runs `kern test` (passing base and candidate `--kernels` directories)
+        against current `main`.
+     4. Runs thermal-prewarmed ABBA `kern bench` (`pairs=2`, pair sign-agreement,
+        external GPU idle check, and SM clock-drift checks) + `guard.toml`.
+     5. Runs `kern test e2e-logits` vs immutable `smoke_reference.parquet`
+        (pass `--e2e-first` or set `e2e_first = true` in `config.toml` to run
+        `e2e-logits` before ABBA and fail fast).
+     6. Archives `check.log`, `ab_verdict.json`, and `e2e.log` into
+        `.kern/optimize/logs/` before cleaning `land_tmp/`.
+     7. On **PASS**: commits squash, fast-forwards `main`, atomically swaps
         `bundles/current`, updates `state.json` & `HISTORY.md`, and notifies
         active lanes via `inbox.jsonl`.
-     7. On **FAIL** (including build errors or conflicts): records exact metrics
+     8. On **FAIL** (including build errors or conflicts): records exact metrics
         in `state.decisions`, advances `queue_cursor`, and writes actionable
         `land_rejected` feedback to the lane's `inbox.jsonl`.
-     - Pass `--dry-run` to evaluate without mutating git or state.
+     - Pass `--dry-run` to evaluate without mutating git or state, or
+       `--retry --submission <id|sha>` to re-evaluate after transient jitter or
+       threshold updates.
      - Refresh roofline scores after each landing; retire `CLOSED` (`%SOL >= 85%`)
        lanes via `optctl.py retire` and re-dispatch freed slots.
      - If `main` improves > 3% or modifies adjacent ops, send a rebase hint via
@@ -149,14 +156,33 @@ Repeat until budget ends, all high-headroom ops hit `CLOSED`, or the user stops:
      python3 "$SKILL_DIR/scripts/optctl.py" wait --timeout 300 --poll 5
      ```
 
-2. **Measurement Edge Cases**:
+2. **Two-Phase Precision Gating & Measurement Edge Cases**:
+   - **Phase 1 -> Phase 2 tiered KL gates**: Harvest bit-exact / default-noise
+     wins first (Phase 1, no `--kl`). Once bandwidth-bound and fusion wins are
+     exhausted and only Tensor Core / output-quantization wins remain, unlock
+     Phase 2 with tiered `config.toml` `[eval]` / `optctl.py land` guardrails
+     against the **same frozen `smoke_reference.parquet`** (never re-record the
+     anchor) and `--e2e-first`:
+     - *Tier 2A (output-layer quantization, e.g., derived low-bit `lm_head`)*:
+       tight KL and zero significant regret flips (e.g., `--kl 5e-4
+       --median-kl 2e-5 --max-regret-05 0`).
+     - *Tier 2B (cumulative intermediate Tensor Core / algorithmic rewrites)*:
+       bounded mean/median KL and tail-regret caps (e.g., `--kl 2e-3
+       --median-kl 5e-5 --max-regret-10 <0.05% of scored positions>
+       --max-regret-20 0`), paired with final Level 2 Model Card benchmark
+       validation before sign-off.
    - **Non-bit-identical prefill guard jitter**: If a prefill precision win
      passes `e2e-logits` and improves the primary workload, inspect
      `guard_deltas_pct` to check whether a guard regression came from MoE
      routing jitter on untouched decode ops.
-   - **Thermal clock drift**: If `eval_gate.py` reports `telemetry_ok: false`
-     (`clock_drift_pct > 6%`), re-run `optctl.py land --ab-pairs 3` once GPU
-     clocks stabilize before rejecting a promising commit.
+   - **Thermal clock drift & low-weight prefill gains**: On workstation/client
+     GPUs with higher thermal jitter, use `--ab-pairs 3` (and `--retry` if an
+     earlier run hit transient drift). For pure prefill wins whose low workload
+     weight yields consistent negative deltas across all ABBA pairs but smaller
+     than `-0.5%`, adjust `gain_threshold_pct` (e.g., `-0.25%`) selectively.
+   - **Post-Phase-2 invariant sync**: After landing new shape-dispatch or tile
+     boundaries, re-run `tests/unit/` and `tests/invariants/` and update any
+     stale bit-exact cross-tile assertions while preserving strict top-1 checks.
 
 ---
 
