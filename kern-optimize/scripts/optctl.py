@@ -38,7 +38,7 @@ from typing import Any, Iterator
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from eval_gate import resolve_kern_bin, run_ab, run_e2e_smoke, run_kern_check, summarize_bench  # noqa: E402
-from gpu_lock import ensure_lockfile, gpu_lease, run_with_timeout  # noqa: E402
+from gpu_lock import ensure_lockfile, gpu_lease, run_with_timeout, wait_gpu_idle  # noqa: E402
 
 SUPERVISOR = SCRIPT_DIR / "worker_supervisor.py"
 OPT_REL = Path(".kern") / "optimize"
@@ -274,7 +274,12 @@ def _write_config_toml(odir: Path, cfg: dict[str, Any]) -> None:
         f'gain_threshold_pct = {cfg["eval"]["gain_threshold_pct"]}',
         f'guard_max_regress_pct = {cfg["eval"]["guard_max_regress_pct"]}',
         f'ab_pairs = {cfg["eval"]["ab_pairs"]}',
+        f'e2e_first = {"true" if cfg["eval"].get("e2e_first") else "false"}',
     ]
+    for opt_key in ("kl_limit", "median_kl_limit", "max_regret_05", "max_regret_10", "max_regret_20"):
+        val = cfg["eval"].get(opt_key)
+        if val is not None:
+            lines.append(f"{opt_key} = {val}")
     (odir / "config.toml").write_text("\n".join(lines) + "\n")
 
 
@@ -294,6 +299,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     (odir / "bundles").mkdir(parents=True, exist_ok=True)
     (odir / "lanes").mkdir(parents=True, exist_ok=True)
     (odir / "land_tmp").mkdir(parents=True, exist_ok=True)
+    (odir / "logs").mkdir(parents=True, exist_ok=True)
 
     # Check clean working tree on main target branch unless --allow-dirty.
     branch = args.branch or git_out(repo, "rev-parse", "--abbrev-ref", "HEAD")
@@ -332,9 +338,11 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     workload = args.workload or ("workloads/serve.toml" if (repo / "workloads/serve.toml").is_file() else "workload.toml")
     guard = args.guard or ("workloads/guard.toml" if (repo / "workloads/guard.toml").is_file() else "")
-    build_cmd = args.build_cmd or "python3 scripts/build.py --arch {arch}"
+    venv_py = repo / ".venv" / "bin" / "python"
+    py_cmd = shlex.quote(str(venv_py)) if venv_py.is_file() else "python3"
+    build_cmd = args.build_cmd or f"{py_cmd} scripts/build.py --arch {{arch}}"
     gen_cmd = args.gen_cmd or (
-        "python3 scripts/gen.py --arch {arch} --profile {profile} "
+        f"{py_cmd} scripts/gen.py --arch {{arch}} --profile {{profile}} "
         "{checkpoint_flag} --out {out_manifest}"
     )
 
@@ -376,6 +384,12 @@ def cmd_init(args: argparse.Namespace) -> None:
             "gain_threshold_pct": args.gain_threshold,
             "guard_max_regress_pct": args.guard_max_regress,
             "ab_pairs": args.ab_pairs,
+            "e2e_first": args.e2e_first,
+            "kl_limit": args.kl,
+            "median_kl_limit": args.median_kl,
+            "max_regret_05": args.max_regret_05,
+            "max_regret_10": args.max_regret_10,
+            "max_regret_20": args.max_regret_20,
         },
     }
     _write_config_toml(odir, cfg)
@@ -404,6 +418,7 @@ def cmd_init(args: argparse.Namespace) -> None:
             if tokenizer:
                 cmd.extend(["--tokenizer", tokenizer])
             with gpu_lease(lock_path, gpu=args.gpu):
+                wait_gpu_idle(args.gpu)
                 rc = run_with_timeout(cmd, timeout_s=1800)
                 if rc != 0:
                     raise SystemExit(f"baseline kern bench failed (rc={rc})")
@@ -459,7 +474,24 @@ def _ingest_lane_submissions(repo: Path, odir: Path, state: dict[str, Any]) -> l
     and unqueued git commits ahead of `last_seen_sha` (crash/reboot recovery)."""
     recovered: list[str] = []
     q_path = odir / "queue.jsonl"
-    existing_shas = {item["sha"] for item in read_jsonl(q_path)} | set(state.get("decisions", {}).keys())
+    decisions = state.get("decisions", {})
+    existing_shas: set[str] = (
+        {item["sha"] for item in read_jsonl(q_path) if item.get("sha")}
+        | set(decisions.keys())
+        | {d["new_main_sha"] for d in decisions.values() if d.get("new_main_sha")}
+    )
+    for k in ("baseline_sha", "main_sha"):
+        if state.get(k):
+            existing_shas.add(state[k])
+    main_sha = state.get("main_sha", "")
+    target_branch = state.get("target_branch", "")
+
+    def _already_on_main(lane_repo: Path, sha: str) -> bool:
+        if main_sha and git(lane_repo, "merge-base", "--is-ancestor", sha, main_sha, check=False).returncode == 0:
+            return True
+        if target_branch and git(repo, "merge-base", "--is-ancestor", sha, target_branch, check=False).returncode == 0:
+            return True
+        return False
 
     for lane_name, lane_info in state.get("lanes", {}).items():
         lane_repo = odir / "lanes" / lane_name / "repo"
@@ -475,23 +507,25 @@ def _ingest_lane_submissions(repo: Path, odir: Path, state: dict[str, Any]) -> l
                 except Exception:
                     continue
                 sha = item.get("sha")
-                if sha and sha not in existing_shas:
+                if sha and sha not in existing_shas and not _already_on_main(lane_repo, sha):
                     append_jsonl(q_path, item)
                     existing_shas.add(sha)
                     lane_info["last_seen_sha"] = sha
                     recovered.append(f"{lane_name}:{sha[:8]}(dropbox)")
                 sf.unlink(missing_ok=True)
 
-        # 2. Scan git commits ahead of last_seen_sha (or base_sha).
-        anchor_sha = lane_info.get("last_seen_sha") or lane_info.get("base_sha")
-        if not anchor_sha:
-            continue
-        p = git(lane_repo, "rev-list", "--reverse", f"{anchor_sha}..HEAD", check=False)
-        if p.returncode != 0:
-            continue
-        commits = [c.strip() for c in p.stdout.splitlines() if c.strip()]
+        # 2. Scan git commits ahead of last_seen_sha (or base_sha / main_sha fallback
+        # if an older unreachable SHA was pruned by git gc), skipping commits already on main.
+        commits: list[str] = []
+        for candidate_anchor in (lane_info.get("last_seen_sha"), lane_info.get("base_sha"), main_sha):
+            if not candidate_anchor:
+                continue
+            p = git(lane_repo, "rev-list", "--reverse", f"{candidate_anchor}..HEAD", check=False)
+            if p.returncode == 0:
+                commits = [c.strip() for c in p.stdout.splitlines() if c.strip()]
+                break
         for sha in commits:
-            if sha in existing_shas:
+            if sha in existing_shas or _already_on_main(lane_repo, sha):
                 lane_info["last_seen_sha"] = sha
                 continue
             title = git_out(lane_repo, "show", "-s", "--format=%s", sha)
@@ -664,16 +698,24 @@ def cmd_status(args: argparse.Namespace) -> None:
     print(f"NEXT_ACTION: {next_action}")
 
 
-def _init_local_submodules(main_repo: Path, target_repo: Path) -> None:
-    """Populate submodules from `main_repo`'s local checkouts (zero network required)."""
-    gm = main_repo / ".gitmodules"
+def _init_local_submodules(
+    main_repo: Path,
+    target_repo: Path,
+    *,
+    extra_sources: list[Path] | None = None,
+) -> None:
+    """Populate submodules from local checkouts (zero network required)."""
+    gm = target_repo / ".gitmodules"
+    if not gm.is_file():
+        gm = main_repo / ".gitmodules"
     if not gm.is_file():
         return
+    sources = [main_repo, *(extra_sources or [])]
     paths = re.findall(r"^\s*path\s*=\s*(.+)$", gm.read_text(), re.MULTILINE)
     for sub_rel in paths:
         sub_rel = sub_rel.strip()
-        src_sub = main_repo / sub_rel
-        if src_sub.exists():
+        src_sub = next((base / sub_rel for base in sources if (base / sub_rel).exists()), None)
+        if src_sub is not None:
             git(target_repo, "config", f"submodule.{sub_rel}.url", str(src_sub))
             subprocess.run(
                 [
@@ -829,19 +871,28 @@ def cmd_resume_lanes(args: argparse.Namespace) -> None:
     duration_s = int(args.minutes * 60)
 
     resumed: list[str] = []
+    stagger = max(0.0, float(getattr(args, "stagger", 2.0)))
     with state_lock(odir):
         state = load_state(odir)
         targets = [args.lane] if args.lane else list(state.get("lanes", {}).keys())
+        to_launch = [
+            name
+            for name in targets
+            if name in state["lanes"]
+            and state["lanes"][name]["status"] in ("interrupted", "paused_quota", "paused", "budget_done")
+        ]
         for name in targets:
-            info = state["lanes"].get(name)
-            if not info:
+            if name not in state["lanes"]:
                 raise SystemExit(f"unknown lane: {name}")
-            if info["status"] in ("interrupted", "paused_quota", "paused", "budget_done"):
-                if not args.no_launch:
-                    _launch_lane_tmux(repo, odir, cfg, name, duration_s)
-                info["status"] = "running" if not args.no_launch else "paused"
-                resumed.append(name)
-                log_event(odir, "lane_resumed", lane=name, duration_s=duration_s)
+        for idx, name in enumerate(to_launch):
+            info = state["lanes"][name]
+            if not args.no_launch:
+                if idx > 0 and stagger > 0:
+                    time.sleep(stagger)
+                _launch_lane_tmux(repo, odir, cfg, name, duration_s)
+            info["status"] = "running" if not args.no_launch else "paused"
+            resumed.append(name)
+            log_event(odir, "lane_resumed", lane=name, duration_s=duration_s)
         if resumed:
             state["phase"] = "RUNNING"
         save_state(odir, state)
@@ -940,17 +991,39 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
     with state_lock(odir):
         state = load_state(odir)
         _ingest_lane_submissions(repo, odir, state)
-        pending = _pending_queue(odir, state)
-        if not pending:
-            print("no pending submissions")
-            return
-        if args.submission:
-            match = [p for p in pending if p[1]["id"] == args.submission]
+        if args.retry:
+            if not args.submission:
+                raise SystemExit("--retry requires --submission <sub_id_or_sha>")
+            all_q = read_jsonl(odir / "queue.jsonl")
+            match = [
+                (i, it)
+                for i, it in enumerate(all_q)
+                if it.get("id") == args.submission
+                or (it.get("sha") and it["sha"].startswith(args.submission))
+            ]
             if not match:
-                raise SystemExit(f"submission {args.submission} not found in pending queue")
-            q_idx, sub = match[0]
+                raise SystemExit(f"submission {args.submission} not found in queue.jsonl for --retry")
+            q_idx, sub = match[-1]
+            prev_dec = state.get("decisions", {}).get(sub.get("sha", ""))
+            if prev_dec and prev_dec.get("verdict") == "landed":
+                raise SystemExit(
+                    f"submission {sub['id']} ({sub['sha'][:8]}) is already landed; refusing --retry"
+                )
         else:
-            q_idx, sub = pending[0]
+            pending = _pending_queue(odir, state)
+            if not pending:
+                print("no pending submissions")
+                return
+            if args.submission:
+                match = [p for p in pending if p[1]["id"] == args.submission]
+                if not match:
+                    raise SystemExit(
+                        f"submission {args.submission} not found in pending queue "
+                        "(pass --retry to re-evaluate a previously decided submission)"
+                    )
+                q_idx, sub = match[0]
+            else:
+                q_idx, sub = pending[0]
         main_sha = state["main_sha"]
         target_branch = state["target_branch"]
         lane_last_landed = state.get("lanes", {}).get(sub["lane"], {}).get("last_landed_sha", "")
@@ -969,22 +1042,32 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
     shutil.rmtree(work_root, ignore_errors=True)
     work_root.mkdir(parents=True, exist_ok=True)
     if not args.dry_run:
-        log_event(odir, "land_start", submission_id=sub_id, lane=lane, sha=cand_sha, against_main=main_sha)
+        log_event(
+            odir,
+            "land_start",
+            submission_id=sub_id,
+            lane=lane,
+            sha=cand_sha,
+            against_main=main_sha,
+            retry=bool(args.retry),
+        )
 
     verdict = "rejected"
     reason = ""
     delta_pct = 0.0
     guard_pct = 0.0
+    abba_ran = False
     new_score_ms = 0.0
     new_main_sha = None
     kl_mean = None
+    e2e_metrics: dict[str, Any] = {}
 
     try:
         # Fetch lane commits into main repo's object store and create scratch worktree.
         subprocess.run(["git", "fetch", "-q", str(lane_repo), cand_sha], cwd=str(repo), check=True)
         git(repo, "branch", "-D", land_branch, check=False)
         git(repo, "worktree", "add", "-q", "-b", land_branch, str(tree), target_branch)
-        _init_local_submodules(repo, tree)
+        _init_local_submodules(repo, tree, extra_sources=[lane_repo])
 
         # Apply only the incremental commits since this lane's last landed commit (or merge-base)
         # so commit 2 on an un-rebased lane never self-conflicts with its own already-landed commit 1.
@@ -1013,6 +1096,10 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
             reason = "empty_diff_after_merge"
             raise RuntimeError("candidate produced empty diff against main")
 
+        # Initialize any submodules introduced by the candidate commit itself.
+        if (tree / ".gitmodules").is_file():
+            _init_local_submodules(repo, tree, extra_sources=[lane_repo])
+
         if args.skip_eval:
             # Used for unit-testing state machine / git landing without a GPU.
             delta_pct = float(sub.get("self_check", {}).get("quick_delta_pct") or -1.0)
@@ -1031,7 +1118,14 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
             weights = cfg["eval"]["weights"]
             tokenizer = cfg["eval"]["tokenizer"]
 
-            # 1. Span-level numerics gate (`kern test` with +candidate shim).
+            kl_limit = args.kl if args.kl is not None else cfg["eval"].get("kl_limit")
+            median_kl_limit = args.median_kl if args.median_kl is not None else cfg["eval"].get("median_kl_limit")
+            max_regret_05 = args.max_regret_05 if args.max_regret_05 is not None else cfg["eval"].get("max_regret_05")
+            max_regret_10 = args.max_regret_10 if args.max_regret_10 is not None else cfg["eval"].get("max_regret_10")
+            max_regret_20 = args.max_regret_20 if args.max_regret_20 is not None else cfg["eval"].get("max_regret_20")
+            e2e_first = bool(args.e2e_first or cfg["eval"].get("e2e_first", False))
+
+            # 1. Span-level numerics gate (`kern test` with repeatable `--kernels`).
             chk = run_kern_check(
                 kern_bin=kern_bin,
                 base_bundle=base_bundle,
@@ -1047,35 +1141,11 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
                 reason = f"kern_test_failed_rc_{chk['rc']}"
                 raise RuntimeError(reason)
 
-            # 2. Thermal-prewarmed ABBA benchmark + guard sweep.
-            guard_rel = cfg["eval"].get("guard", "")
-            pairs = args.ab_pairs if args.ab_pairs > 0 else int(cfg["eval"]["ab_pairs"])
-            ab_res = run_ab(
-                kern_bin=kern_bin,
-                base_bundle=base_bundle,
-                cand_bundle=cand_bundle,
-                workload=repo / cfg["eval"]["workload"],
-                guard_workload=(repo / guard_rel) if guard_rel else None,
-                weights=weights,
-                tokenizer=tokenizer,
-                gpu=gpu,
-                lock_path=lock_path,
-                out_dir=work_root / "ab",
-                pairs=pairs,
-                prewarm=True,
-                gain_threshold_pct=float(cfg["eval"]["gain_threshold_pct"]),
-                guard_max_regress_pct=float(cfg["eval"]["guard_max_regress_pct"]),
-            )
-            delta_pct = ab_res["delta_pct"]
-            guard_pct = ab_res["guard_worst_pct"]
-            new_score_ms = ab_res["b_median_ms"]
-            if not ab_res["win"]:
-                reason = ab_res["reason"]
-                raise RuntimeError(reason)
-
-            # 3. Anti-drift e2e-logits gate against frozen smoke_reference.parquet (if configured).
-            anchor_rel = cfg["eval"].get("anchor_ref", "")
-            if anchor_rel:
+            def _run_e2e_gate() -> None:
+                nonlocal kl_mean, e2e_metrics, reason
+                anchor_rel = cfg["eval"].get("anchor_ref", "")
+                if not anchor_rel:
+                    return
                 anchor_path = repo / anchor_rel
                 e2e = run_e2e_smoke(
                     kern_bin=kern_bin,
@@ -1085,11 +1155,63 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
                     gpu=gpu,
                     lock_path=lock_path,
                     out_prefix=work_root / "e2e_smoke",
+                    kl_limit=kl_limit,
+                    median_kl_limit=median_kl_limit,
+                    max_regret_05=max_regret_05,
+                    max_regret_10=max_regret_10,
+                    max_regret_20=max_regret_20,
                 )
                 kl_mean = e2e.get("kl_mean")
+                e2e_metrics = {
+                    "mean_kl": e2e.get("kl_mean"),
+                    "median_kl": e2e.get("median_kl"),
+                    "p99_kl": e2e.get("p99_kl"),
+                    "flips": e2e.get("flips"),
+                    "regret_05": e2e.get("regret_05"),
+                    "regret_10": e2e.get("regret_10"),
+                    "regret_20": e2e.get("regret_20"),
+                    "max_regret": e2e.get("max_regret"),
+                }
                 if not e2e["pass"]:
-                    reason = f"e2e_logits_failed_rc_{e2e['rc']}"
+                    detail = "; ".join(e2e.get("guardrail_failures") or [f"rc={e2e['rc']}"])
+                    reason = f"e2e_logits_failed ({detail})"
                     raise RuntimeError(reason)
+
+            def _run_abba_gate() -> None:
+                nonlocal abba_ran, delta_pct, guard_pct, new_score_ms, reason
+                guard_rel = cfg["eval"].get("guard", "")
+                pairs = args.ab_pairs if args.ab_pairs > 0 else int(cfg["eval"]["ab_pairs"])
+                ab_res = run_ab(
+                    kern_bin=kern_bin,
+                    base_bundle=base_bundle,
+                    cand_bundle=cand_bundle,
+                    workload=repo / cfg["eval"]["workload"],
+                    guard_workload=(repo / guard_rel) if guard_rel else None,
+                    weights=weights,
+                    tokenizer=tokenizer,
+                    gpu=gpu,
+                    lock_path=lock_path,
+                    out_dir=work_root / "ab",
+                    pairs=pairs,
+                    prewarm=True,
+                    gain_threshold_pct=float(cfg["eval"]["gain_threshold_pct"]),
+                    guard_max_regress_pct=float(cfg["eval"]["guard_max_regress_pct"]),
+                )
+                abba_ran = True
+                delta_pct = ab_res["delta_pct"]
+                guard_pct = ab_res["guard_worst_pct"]
+                new_score_ms = ab_res["b_median_ms"]
+                if not ab_res["win"]:
+                    reason = ab_res["reason"]
+                    raise RuntimeError(reason)
+
+            # 2 & 3. Run e2e-logits and ABBA+guard (fail-fast e2e first when configured).
+            if e2e_first:
+                _run_e2e_gate()
+                _run_abba_gate()
+            else:
+                _run_abba_gate()
+                _run_e2e_gate()
 
             verdict = "landed"
             reason = "pass"
@@ -1120,13 +1242,41 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
             reason = f"build_or_exec_error: {exc}"
         verdict = "rejected"
     finally:
+        # Preserve diagnostic logs before removing ephemeral scratch worktree.
+        log_dir = odir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        for src_rel, dst_suffix in (
+            ("check.log", "check.log"),
+            ("ab/ab_verdict.json", "ab_verdict.json"),
+            ("e2e_smoke.log", "e2e.log"),
+        ):
+            src_f = work_root / src_rel
+            if src_f.is_file():
+                try:
+                    shutil.copyfile(src_f, log_dir / f"{sub_id}_{dst_suffix}")
+                except OSError:
+                    pass
         if tree.exists():
             git(repo, "worktree", "remove", "--force", str(tree), check=False)
         git(repo, "branch", "-D", land_branch, check=False)
         shutil.rmtree(work_root, ignore_errors=True)
 
     if args.dry_run:
-        print(json.dumps({"dry_run": True, "submission_id": sub_id, "verdict": verdict, "delta_pct": delta_pct, "guard_max_pct": guard_pct, "kl_mean": kl_mean, "reason": reason}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "submission_id": sub_id,
+                    "verdict": verdict,
+                    "delta_pct": delta_pct,
+                    "guard_max_pct": guard_pct,
+                    "kl_mean": kl_mean,
+                    "e2e": e2e_metrics or None,
+                    "reason": reason,
+                },
+                indent=2,
+            )
+        )
         return
 
     with state_lock(odir):
@@ -1141,6 +1291,7 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
             "delta_pct": delta_pct,
             "guard_max_pct": guard_pct,
             "kl_mean": kl_mean,
+            "e2e": e2e_metrics or None,
             "reason": reason,
             "evaluated_at": utc_now(),
         }
@@ -1156,6 +1307,9 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
             state["current_score_ms"] = new_score_ms
             if lane in state.get("lanes", {}):
                 state["lanes"][lane]["last_landed_sha"] = cand_sha
+                prev_seen = state["lanes"][lane].get("last_seen_sha", "")
+                if not prev_seen or git(lane_repo, "merge-base", "--is-ancestor", prev_seen, cand_sha, check=False).returncode == 0:
+                    state["lanes"][lane]["last_seen_sha"] = cand_sha
             landed_count = sum(1 for d in state["decisions"].values() if d["verdict"] == "landed")
             _append_history_row(odir, landed_count, lane, new_main_sha[:12], delta_pct, new_score_ms, guard_pct, title)
             log_event(
@@ -1167,6 +1321,7 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
                 new_main_sha=new_main_sha,
                 delta_pct=delta_pct,
                 score_ms=new_score_ms,
+                kl_mean=kl_mean,
             )
             # Notify submitting lane + broadcast to active peer lanes.
             for lname, linfo in state.get("lanes", {}).items():
@@ -1199,21 +1354,40 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
                 sha=cand_sha,
                 delta_pct=delta_pct,
                 guard_max_pct=guard_pct,
+                kl_mean=kl_mean,
                 reason=reason,
             )
             if lane in state.get("lanes", {}):
                 action = "rebase_onto_main_and_resubmit" if reason == "merge_conflict" else "analyze_and_pivot"
+                parts: list[str] = []
+                if abba_ran:
+                    parts.append(f"delta={delta_pct:+.2f}%, guard={guard_pct:+.2f}%")
+                if kl_mean is not None:
+                    parts.append(f"kl={kl_mean:.3e}")
+                metrics_str = f" ({', '.join(parts)})" if parts else ""
                 write_inbox(
                     odir,
                     lane,
                     "land_rejected",
                     state["main_sha"][:12],
-                    f"{sub_id} ({cand_sha[:8]}) rejected: {reason} (delta={delta_pct:+.2f}%, guard={guard_pct:+.2f}%).",
+                    f"{sub_id} ({cand_sha[:8]}) rejected: {reason}{metrics_str}.",
                     action=action,
                 )
         save_state(odir, state)
 
-    print(json.dumps({"submission_id": sub_id, "verdict": verdict, "delta_pct": delta_pct, "reason": reason, "new_main_sha": new_main_sha}, indent=2))
+    print(
+        json.dumps(
+            {
+                "submission_id": sub_id,
+                "verdict": verdict,
+                "delta_pct": delta_pct,
+                "kl_mean": kl_mean,
+                "reason": reason,
+                "new_main_sha": new_main_sha,
+            },
+            indent=2,
+        )
+    )
 
 
 def cmd_tell(args: argparse.Namespace) -> None:
@@ -1373,6 +1547,12 @@ def main() -> None:
     sp_init.add_argument("--gain-threshold", type=float, default=-0.5)
     sp_init.add_argument("--guard-max-regress", type=float, default=2.0)
     sp_init.add_argument("--ab-pairs", type=int, default=2)
+    sp_init.add_argument("--kl", type=float, default=None, help="Optional e2e-logits --kl limit in nats")
+    sp_init.add_argument("--median-kl", type=float, default=None, help="Optional e2e-logits median KL guardrail")
+    sp_init.add_argument("--max-regret-05", type=int, default=None, help="Max flips with regret >= 0.5 nats")
+    sp_init.add_argument("--max-regret-10", type=int, default=None, help="Max flips with regret >= 1.0 nats")
+    sp_init.add_argument("--max-regret-20", type=int, default=None, help="Max flips with regret >= 2.0 nats")
+    sp_init.add_argument("--e2e-first", action="store_true", help="Run e2e-logits before ABBA to fail fast")
     sp_init.add_argument("--tmux-session", default="")
     sp_init.add_argument("--kern-bin", default="", help="Path to kern binary (default: KERN_BIN -> PATH -> ../kern/target/release/kern)")
     sp_init.add_argument("--hmz-bin", default=os.environ.get("HMZ_BIN", "hmz"))
@@ -1395,6 +1575,7 @@ def main() -> None:
     sp_resume = sub.add_parser("resume-lanes", help="Respawn interrupted or quota-paused lanes")
     sp_resume.add_argument("--lane", default="")
     sp_resume.add_argument("--minutes", type=int, default=90)
+    sp_resume.add_argument("--stagger", type=float, default=2.0, help="Seconds between launching multiple lanes")
     sp_resume.add_argument("--no-launch", action="store_true")
 
     sp_submit = sub.add_parser("submit", help="Enqueue a verified local commit from a worker lane")
@@ -1406,7 +1587,14 @@ def main() -> None:
 
     sp_land = sub.add_parser("land", help="Verify and land next queued submission in scratch worktree")
     sp_land.add_argument("--submission", default="")
+    sp_land.add_argument("--retry", action="store_true", help="Re-evaluate a previously decided submission")
     sp_land.add_argument("--ab-pairs", type=int, default=0, help="Override config.toml ab_pairs (0 = use config)")
+    sp_land.add_argument("--kl", type=float, default=None, help="Override config.toml e2e-logits --kl limit")
+    sp_land.add_argument("--median-kl", type=float, default=None, help="Override median KL guardrail")
+    sp_land.add_argument("--max-regret-05", type=int, default=None, help="Override max flips with regret >= 0.5")
+    sp_land.add_argument("--max-regret-10", type=int, default=None, help="Override max flips with regret >= 1.0")
+    sp_land.add_argument("--max-regret-20", type=int, default=None, help="Override max flips with regret >= 2.0")
+    sp_land.add_argument("--e2e-first", action="store_true", help="Run e2e-logits before ABBA to fail fast")
     sp_land.add_argument("--dry-run", action="store_true")
     sp_land.add_argument("--skip-eval", action="store_true")
 

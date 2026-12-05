@@ -3,17 +3,16 @@
 
 Provides:
   - `score`: weighted workload cost & per-op share from `kern bench` JSON.
-  - `check`: span-level `kern test` with automatic `+candidate` module-rename shim
-             (ensures in-place cubin edits with unchanged module names are replayed).
-  - `e2e-smoke`: anti-drift `kern test e2e-logits` gate against frozen anchor parquet.
+  - `check`: span-level `kern test` with repeatable `--kernels` (base + candidate).
+  - `e2e-smoke`: anti-drift `kern test e2e-logits` gate against frozen anchor parquet,
+                 with structured KL / median / regret parsing and optional guardrails.
   - `ab`: thermal-prewarmed interleaved ABBA `kern bench` over primary workload + guard,
-          checking SM clock/temp telemetry stability and regression thresholds.
+          checking external GPU idle state, SM clock/temp telemetry, and regression gates.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,7 +25,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from gpu_lock import gpu_lease, query_gpu_telemetry, run_with_timeout  # noqa: E402
+from gpu_lock import gpu_lease, query_gpu_telemetry, run_with_timeout, wait_gpu_idle  # noqa: E402
 
 
 def resolve_kern_bin(explicit: str = "", repo: Path | None = None) -> str:
@@ -283,91 +282,56 @@ def compare_ab_runs(
 
 
 # ---------------------------------------------------------------------------
-# `+candidate` shim for `kern test`
+# Subcommand runners & e2e-logits parser
 # ---------------------------------------------------------------------------
 
-def prepare_candidate_manifest_for_kern_test(
-    base_manifest: Path,
-    base_kernels: Path,
-    cand_manifest: Path,
-    cand_kernels: Path,
-    work_dir: Path,
-) -> tuple[Path, Path, list[str]]:
-    """Rename modules whose sha256 changed to `<mod>+candidate` so `kern test`
-    always detects and replays in-place cubin edits."""
-    work_dir.mkdir(parents=True, exist_ok=True)
-    merged_kernels = work_dir / "kernels"
-    merged_kernels.mkdir(parents=True, exist_ok=True)
-
-    # Copy base cubins first.
-    if base_kernels.is_dir():
-        for f in base_kernels.glob("*.cubin"):
-            shutil.copyfile(f, merged_kernels / f.name)
-
-    base = json.loads(base_manifest.read_text())
-    cand = json.loads(cand_manifest.read_text())
-    base_mods = base.get("modules", {})
-    cand_mods = cand.get("modules", {})
-
-    changed = sorted(
-        k for k, v in cand_mods.items()
-        if base_mods.get(k, {}).get("sha256") != v.get("sha256")
-    )
-
-    # Build sha256 -> file lookup in cand_kernels so source filename never breaks copy.
-    cand_by_name = {f.name: f for f in cand_kernels.glob("*.cubin")} if cand_kernels.is_dir() else {}
-    for k in changed:
-        mod_entry = cand_mods[k]
-        src_name = mod_entry.get("source", "")
-        src_file = cand_by_name.get(src_name)
-        if src_file is None:
-            # Fallback 1: scan by sha12 in filename.
-            sha = mod_entry.get("sha256", "")
-            for f in cand_by_name.values():
-                if sha and sha[:12] in f.name:
-                    src_file = f
-                    break
-            # Fallback 2: exact content SHA-256 match (handles arbitrary filenames).
-            if src_file is None and sha:
-                for f in cand_by_name.values():
-                    if hashlib.sha256(f.read_bytes()).hexdigest() == sha:
-                        src_file = f
-                        break
-        if src_file is not None:
-            dst_name = f"{k}+candidate-{mod_entry.get('sha256', '')[:12]}.cubin"
-            shutil.copyfile(src_file, merged_kernels / dst_name)
-            mod_entry["source"] = dst_name
-
-    # Also copy unchanged candidate-only cubins if any.
-    for name, f in cand_by_name.items():
-        if not (merged_kernels / name).exists():
-            shutil.copyfile(f, merged_kernels / name)
-
-    changed_set = set(changed)
-    cand["modules"] = {
-        (f"{k}+candidate" if k in changed_set else k): v
-        for k, v in cand_mods.items()
+def parse_e2e_log(text: str) -> dict[str, Any]:
+    """Parse structured metrics from `kern test e2e-logits` stdout/stderr."""
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    res: dict[str, Any] = {
+        "pass_line": False,
+        "positions": None,
+        "mean_kl": None,
+        "median_kl": None,
+        "p99_kl": None,
+        "flips": 0,
+        "regret_05": 0,
+        "regret_10": 0,
+        "regret_20": 0,
+        "max_regret": 0.0,
     }
+    m = re.search(r"^(PASS|FAIL)\s+mean\s+KL\s+([0-9.eE+-]+)", clean, re.MULTILINE)
+    if m:
+        res["pass_line"] = m.group(1) == "PASS"
+        res["mean_kl"] = float(m.group(2))
+    else:
+        m2 = re.search(r"mean[\s_]+kl\s*[=:]?\s*([0-9.eE+-]+)", clean, re.IGNORECASE)
+        if m2:
+            try:
+                res["mean_kl"] = float(m2.group(1))
+            except ValueError:
+                pass
+    m = re.search(r"over\s+(\d+)\s+scored\s+position", clean)
+    if m:
+        res["positions"] = int(m.group(1))
+    m = re.search(r"kl\s+median\s+([0-9.eE+-]+)\s+·\s+p99\s+([0-9.eE+-]+)", clean)
+    if m:
+        res["median_kl"] = float(m.group(1))
+        res["p99_kl"] = float(m.group(2))
+    m = re.search(r"flips\s+(\d+)\s+flip", clean)
+    if m:
+        res["flips"] = int(m.group(1))
+    m = re.search(
+        r"by regret in nats:\s*(\d+)\s*(?:≥|>=)\s*0\.5\s*·\s*(\d+)\s*(?:≥|>=)\s*1(?:\.0)?\s*·\s*(\d+)\s*(?:≥|>=)\s*2(?:\.0)?\s*·\s*most\s+([0-9.eE+-]+)",
+        clean,
+    )
+    if m:
+        res["regret_05"] = int(m.group(1))
+        res["regret_10"] = int(m.group(2))
+        res["regret_20"] = int(m.group(3))
+        res["max_regret"] = float(m.group(4))
+    return res
 
-    def _rename_refs(obj: Any) -> None:
-        if isinstance(obj, dict):
-            if "module" in obj and obj["module"] in changed_set:
-                obj["module"] = f"{obj['module']}+candidate"
-            for val in obj.values():
-                _rename_refs(val)
-        elif isinstance(obj, list):
-            for item in obj:
-                _rename_refs(item)
-
-    _rename_refs(cand.get("ops", {}))
-    out_manifest = work_dir / "candidate.json"
-    out_manifest.write_text(json.dumps(cand, indent=2) + "\n")
-    return out_manifest, merged_kernels, changed
-
-
-# ---------------------------------------------------------------------------
-# Subcommand runners
-# ---------------------------------------------------------------------------
 
 def _bundle_paths(bundle: Path) -> tuple[Path, Path]:
     manifest = bundle / "model.json"
@@ -395,12 +359,6 @@ def run_kern_check(
     base_mf, base_k = _bundle_paths(base_bundle)
     cand_mf, cand_k = _bundle_paths(cand_bundle)
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
-    work_dir = out_prefix.parent / f"{out_prefix.name}.work"
-    shutil.rmtree(work_dir, ignore_errors=True)
-
-    patched_mf, merged_k, changed = prepare_candidate_manifest_for_kern_test(
-        base_mf, base_k, cand_mf, cand_k, work_dir
-    )
 
     out_json = out_prefix.with_suffix(".json")
     out_log = out_prefix.with_suffix(".log")
@@ -409,8 +367,9 @@ def run_kern_check(
         "test",
         "--capacity", str(capacity),
         "--reference", str(base_mf),
-        "--manifest", str(patched_mf),
-        "--kernels", str(merged_k),
+        "--manifest", str(cand_mf),
+        "--kernels", str(base_k),
+        "--kernels", str(cand_k),
         "--gpu", gpu,
         "--out", str(out_json),
     ]
@@ -421,16 +380,12 @@ def run_kern_check(
     if no_sweep:
         cmd.append("--no-sweep")
 
-    try:
-        with gpu_lease(lock_path, gpu=gpu):
-            with out_log.open("w") as logf:
-                rc = run_with_timeout(cmd, timeout_s=timeout_s, stdout=logf, stderr=subprocess.STDOUT)
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+    with gpu_lease(lock_path, gpu=gpu):
+        with out_log.open("w") as logf:
+            rc = run_with_timeout(cmd, timeout_s=timeout_s, stdout=logf, stderr=subprocess.STDOUT)
     return {
         "rc": rc,
         "pass": rc == 0,
-        "changed_modules": changed,
         "out_json": str(out_json),
         "out_log": str(out_log),
     }
@@ -446,6 +401,11 @@ def run_e2e_smoke(
     lock_path: Path,
     out_prefix: Path,
     kl_limit: float | None = None,
+    median_kl_limit: float | None = None,
+    max_regret_05: int | None = None,
+    max_regret_10: int | None = None,
+    max_regret_20: int | None = None,
+    check_idle: bool = True,
     timeout_s: int = 2400,
 ) -> dict[str, Any]:
     cand_mf, cand_k = _bundle_paths(cand_bundle)
@@ -468,22 +428,41 @@ def run_e2e_smoke(
         cmd.extend(["--kl", str(kl_limit)])
 
     with gpu_lease(lock_path, gpu=gpu):
+        if check_idle:
+            wait_gpu_idle(gpu)
         with out_log.open("w") as logf:
             rc = run_with_timeout(cmd, timeout_s=timeout_s, stdout=logf, stderr=subprocess.STDOUT)
 
-    kl_mean = None
-    if out_log.is_file():
-        m = re.search(r"mean[\s_]+kl\s*[=:]\s*([0-9.eE+-]+)", out_log.read_text(errors="replace"), re.IGNORECASE)
-        if m:
-            try:
-                kl_mean = float(m.group(1))
-            except ValueError:
-                kl_mean = None
+    metrics = parse_e2e_log(out_log.read_text(errors="replace")) if out_log.is_file() else parse_e2e_log("")
+    guardrail_failures: list[str] = []
+    if rc != 0:
+        if metrics["mean_kl"] is not None:
+            guardrail_failures.append(f"e2e_rc={rc}, mean_kl={metrics['mean_kl']:.3e}")
+        else:
+            guardrail_failures.append(f"e2e_rc={rc}")
+    if median_kl_limit is not None:
+        if metrics["median_kl"] is None or metrics["median_kl"] > median_kl_limit:
+            guardrail_failures.append(f"median_kl={metrics['median_kl']} > {median_kl_limit}")
+    if max_regret_05 is not None and metrics["regret_05"] > max_regret_05:
+        guardrail_failures.append(f"regret>=0.5={metrics['regret_05']} > {max_regret_05}")
+    if max_regret_10 is not None and metrics["regret_10"] > max_regret_10:
+        guardrail_failures.append(f"regret>=1.0={metrics['regret_10']} > {max_regret_10}")
+    if max_regret_20 is not None and metrics["regret_20"] > max_regret_20:
+        guardrail_failures.append(f"regret>=2.0={metrics['regret_20']} > {max_regret_20}")
 
     return {
         "rc": rc,
-        "pass": rc == 0,
-        "kl_mean": kl_mean,
+        "pass": rc == 0 and len(guardrail_failures) == 0,
+        "positions": metrics["positions"],
+        "kl_mean": metrics["mean_kl"],
+        "median_kl": metrics["median_kl"],
+        "p99_kl": metrics["p99_kl"],
+        "flips": metrics["flips"],
+        "regret_05": metrics["regret_05"],
+        "regret_10": metrics["regret_10"],
+        "regret_20": metrics["regret_20"],
+        "max_regret": metrics["max_regret"],
+        "guardrail_failures": guardrail_failures,
         "out_parquet": str(out_parquet),
         "out_log": str(out_log),
     }
@@ -537,6 +516,7 @@ def run_ab(
     prewarm: bool = True,
     gain_threshold_pct: float = -0.5,
     guard_max_regress_pct: float = 2.0,
+    check_idle: bool = True,
     timeout_s: int = 900,
 ) -> dict[str, Any]:
     """Run thermal-prewarmed interleaved ABBA benchmark under one GPU lease."""
@@ -547,6 +527,8 @@ def run_ab(
     gb_reports: list[dict[str, Any]] = []
 
     with gpu_lease(lock_path, gpu=gpu):
+        if check_idle:
+            wait_gpu_idle(gpu)
         if prewarm:
             # One short throwaway run on base to bring GPU clocks/temperature to steady state.
             _run_one_bench(
@@ -617,7 +599,7 @@ def main() -> None:
     sp_score.add_argument("--top-ops", type=int, default=15)
     sp_score.add_argument("--json", action="store_true", dest="as_json")
 
-    sp_check = sub.add_parser("check", help="Run kern test with +candidate module shim")
+    sp_check = sub.add_parser("check", help="Run kern test comparing base and candidate bundles")
     sp_check.add_argument("--base", required=True)
     sp_check.add_argument("--cand", required=True)
     sp_check.add_argument("--weights", action="append", required=True)
@@ -637,6 +619,11 @@ def main() -> None:
     sp_e2e.add_argument("--lock", required=True)
     sp_e2e.add_argument("--out", required=True)
     sp_e2e.add_argument("--kl", type=float, default=None)
+    sp_e2e.add_argument("--median-kl", type=float, default=None)
+    sp_e2e.add_argument("--max-regret-05", type=int, default=None)
+    sp_e2e.add_argument("--max-regret-10", type=int, default=None)
+    sp_e2e.add_argument("--max-regret-20", type=int, default=None)
+    sp_e2e.add_argument("--allow-busy-gpu", action="store_true")
     sp_e2e.add_argument("--kern-bin", default="")
 
     sp_ab = sub.add_parser("ab", help="Run thermal-prewarmed ABBA benchmark")
@@ -653,6 +640,7 @@ def main() -> None:
     sp_ab.add_argument("--no-prewarm", action="store_true")
     sp_ab.add_argument("--gain-threshold", type=float, default=-0.5)
     sp_ab.add_argument("--guard-max-regress", type=float, default=2.0)
+    sp_ab.add_argument("--allow-busy-gpu", action="store_true")
     sp_ab.add_argument("--kern-bin", default="")
 
     args = ap.parse_args()
@@ -696,9 +684,14 @@ def main() -> None:
             lock_path=Path(args.lock),
             out_prefix=Path(args.out),
             kl_limit=args.kl,
+            median_kl_limit=args.median_kl,
+            max_regret_05=args.max_regret_05,
+            max_regret_10=args.max_regret_10,
+            max_regret_20=args.max_regret_20,
+            check_idle=not args.allow_busy_gpu,
         )
         print(json.dumps(res, indent=2))
-        sys.exit(res["rc"])
+        sys.exit(0 if res["pass"] else (res["rc"] or 1))
 
     if args.cmd == "ab":
         verdict = run_ab(
@@ -716,6 +709,7 @@ def main() -> None:
             prewarm=not args.no_prewarm,
             gain_threshold_pct=args.gain_threshold,
             guard_max_regress_pct=args.guard_max_regress,
+            check_idle=not args.allow_busy_gpu,
         )
         print(json.dumps(verdict, indent=2))
         sys.exit(0 if verdict["win"] else 1)
