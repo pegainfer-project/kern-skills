@@ -45,6 +45,7 @@ def gpu_lease(
     gpu: str = "0",
     *,
     set_cuda_visible: bool = False,
+    heartbeat_s: float = 30.0,
 ) -> Iterator[None]:
     """Acquire exclusive flock on `lock_path` (reentrant for the same lock).
 
@@ -71,7 +72,23 @@ def gpu_lease(
     prev_lease = os.environ.get(LEASE_ENV)
     prev_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        wait_start = time.monotonic()
+        last_beat = wait_start
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                now = time.monotonic()
+                if heartbeat_s > 0 and (now - last_beat) >= heartbeat_s:
+                    elapsed = int(now - wait_start)
+                    print(
+                        f"[gpu_lock] waiting for {lock_path.name} ({elapsed}s elapsed)...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_beat = now
+                time.sleep(0.25)
         os.environ[LEASE_ENV] = resolved
         if set_cuda_visible and gpu and "CUDA_VISIBLE_DEVICES" not in os.environ:
             os.environ["CUDA_VISIBLE_DEVICES"] = gpu
@@ -126,6 +143,59 @@ def run_with_timeout(
             pass
         proc.wait()
         return 124
+
+
+def query_compute_apps(gpu: str = "0") -> list[str]:
+    """Return active external compute processes on `gpu` via nvidia-smi."""
+    gpu_ids = [g.strip() for g in gpu.split(",") if g.strip()] or ["0"]
+    self_pid = str(os.getpid())
+    found: list[str] = []
+    for gid in gpu_ids:
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "-i",
+                    gid,
+                    "--query-compute-apps=pid,process_name,used_memory",
+                    "--format=csv,noheader",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            return []
+        if proc.returncode != 0 or not proc.stdout.strip():
+            continue
+        for line in proc.stdout.splitlines():
+            s = line.strip()
+            if not s or "[Not Supported]" in s:
+                continue
+            pid_tok = s.split(",", 1)[0].strip()
+            if pid_tok == self_pid:
+                continue
+            found.append(f"gpu{gid}: {s}")
+    return found
+
+
+def wait_gpu_idle(gpu: str = "0", *, timeout_s: int = 120, poll_s: float = 5.0) -> None:
+    """Wait until no external compute process is running on `gpu`."""
+    deadline = time.monotonic() + max(0, timeout_s)
+    while True:
+        procs = query_compute_apps(gpu)
+        if not procs:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"GPU {gpu} busy with external compute process(es) after {timeout_s}s: {procs}"
+            )
+        print(
+            f"[gpu_lock] waiting for GPU {gpu} to become idle (external: {procs})",
+            file=sys.stderr,
+            flush=True,
+        )
+        time.sleep(poll_s)
 
 
 def query_gpu_telemetry(gpu: str = "0") -> dict[str, Any]:
