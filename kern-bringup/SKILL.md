@@ -46,7 +46,15 @@ Collect or confirm four inputs before writing code:
    fused QKV/gate-up layouts or quantization scale shapes).
 2. Read the architecture reference end-to-end and map every block, residual
    path, scaling factor, logit softcap, activation, and KV/recurrent state.
-3. Populate `model.toml` (identity, checkpoint, supported SM arches, profiles)
+   When an official inference implementation exists (e.g., vLLM or SGLang),
+   cross-check it layer by layer rather than trusting HF `modeling_*.py` alone
+   (e.g., activation clamping/softcaps, custom `config.json` switches, norm
+   `eps`, RoPE layout, and recurrent/conv state ordering).
+3. On a new SM target or quantization format, run a quick micro-probe before
+   writing full kernels: confirm target SM capabilities (MMA/TMA support, SMEM
+   limit, register file), DSL AOT target/ABI parameters, and packed low-bit
+   weight nibble/scale encoding.
+4. Populate `model.toml` (identity, checkpoint, supported SM arches, profiles)
    and `precision.toml` (storage & compute dtypes).
 
 ### Phase 1: Operator Inventory & Prior-Art Search
@@ -83,12 +91,14 @@ Collect or confirm four inputs before writing code:
    ```bash
    python3 scripts/build.py --arch <sm_arch>
    ```
-   Check `build/<sm_arch>/build_index.json` for entry symbols, registers,
-   static SMEM, and ABI probe JSON.
+   Check `build/<sm_arch>/build_index.json` and `ptxas -v` logs for entry
+   symbols, register budget (`regs * threads <= 65536` to avoid launch resource
+   failures), zero stack/local spills (`STACK:0 LOCAL:0`), static SMEM, and ABI
+   probe JSON.
 3. Implement **Level 0** math unit tests in `tests/unit/` comparing every
    custom or extracted kernel against its standalone FP32/FP64 formula.
-4. Run `compute-sanitizer --tool memcheck` on every new kernel before wiring
-   the full model.
+4. Run `compute-sanitizer --tool memcheck` (and `--tool synccheck` on custom
+   shared-memory reductions) on every new kernel before wiring the full model.
 
 ### Phase 3: Emit & Verify Manifest v7 (`scripts/gen.py`)
 
@@ -135,7 +145,10 @@ invariance. Fix every failure before Phase 5.
    ```
 4. Pin cubin hashes (`python3 scripts/build.py --arch <sm> --pin`), run
    `python3 scripts/check.py`, and capture a baseline `kern bench --workload
-   workloads/serve.toml`.
+   workloads/serve.toml`. Ensure `workloads/serve.toml` and `workloads/guard.toml`
+   match the target deployment profile (remember `kern bench` scores an
+   arithmetic weighted mean in ms, so balance decode and prefill weights so
+   neither drowns out the other).
 
 ## Debugging Ladder (When Level 1 or Level 2 Fails)
 

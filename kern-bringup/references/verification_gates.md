@@ -12,8 +12,9 @@ e2e-logits regression baseline.
   formula in pure FP32/FP64 PyTorch/NumPy.
 - Cover edge shapes: non-multiple-of-tile dims, `rows=1`, `rows=chunk`, tail
   blocks, zero/negative scales, extreme softmax inputs, empty/full MoE buckets.
-- Run under `compute-sanitizer --tool memcheck` to catch OOB accesses,
-  uninitialized shared memory, and alignment faults before full-model wiring.
+- Run under `compute-sanitizer --tool memcheck` (and `--tool synccheck` for
+  shared-memory reductions) to catch OOB accesses, barrier races, uninitialized
+  shared memory, and alignment faults before full-model wiring.
 
 ---
 
@@ -35,7 +36,10 @@ RoPE offset, mask, and CUDA Graph bugs:
    - (A) Prefilling tokens `[0..N]` in one pass, and
    - (B) Prefilling `[0..N-k]` followed by `k` decode steps over `[N-k..N]`.
    Catches KV write/read layout mismatches, RoPE offsets, and recurrent state
-   divergence between prefill and decode kernels.
+   divergence between prefill and decode kernels. When prefill and decode cross
+   an intentional kernel/quantization boundary (e.g., W8A8 prefill vs. W8A16
+   decode), split the check into a same-path short prompt (tight KL) and a
+   cross-path prompt (wider quantization KL + identical top-1).
 4. **Eager vs CUDA Graph Invariance**:
    Compare `kern run --eager` against default graph-captured execution on
    identical inputs. Catches uncaptured resets and workspace aliasing.
@@ -54,7 +58,16 @@ published Model Card:
    `artifacts/manifests/<sm>/<profile>.json`, `artifacts/kernels/<sm>/`, and
    the checkpoint directory.
 2. Verify chat rendering, stop/EOS tokens (`generation_config.json`),
-   tool-call parsing (`chat.tool_parser`), and sampling defaults.
+   tool-call parsing (`chat.tool_parser`), and sampling defaults (if the
+   checkpoint omits `generation_config.json`, pass Model Card sampling defaults
+   explicitly).
+   - **Thinking / reasoning models**: Capture one raw server response first.
+     If `chat_template.jinja` prepends `<think>` inside the prompt, strip
+     reasoning by end-tag (e.g., `think_end_token=</think>`) rather than paired
+     `<think>...</think>` regexes. Ensure benchmark stop sequences do not
+     truncate mid-thought, match the Model Card's reasoning prompt/few-shot
+     convention to avoid artificial thought bloat, and validate custom task
+     YAML parsing before launching full runs.
 3. Run `tests/e2e/run_eval.py` (e.g., `gsm8k`, `humaneval`, `mmlu`) against the
    live endpoint and confirm the score matches the Model Card (within expected
    sampling variance and any intentional quantization delta in `precision.toml`).
