@@ -15,11 +15,13 @@ Temporary field notes for known upstream `kern` runtime/CLI quirks observed on
 | `e2e-logits record`: `needs N token slots: lease denied` on `<= 32K` profile | §1.2 |
 | `kern test` / `e2e-logits` scores wrong auxiliary buffer instead of main logits | §1.3 |
 | `e2e-logits` jumps to a fixed KL floor after upgrading `max_seqs` | §1.4 |
+| `e2e-logits` cannot directly verify speculative `round` (`rows > 1`) | §1.5 |
 | `kern-serve` or `e2e-logits` killed with `SIGTERM` (`rc=-15`) on unified memory | §2.1 |
 | Large-KV (`>40 GiB`) `guard.toml` suddenly 3×–15× slower after long `e2e-logits` | §2.2 |
 | Recurrent-state model gets `prefix_hit_tokens=0` / `prompt_skips` under default flags | §2.3 |
 | `/v1/chat/completions` prefill slower than `/v1/completions` on recurrent-state model | §2.4 |
 | `0%` prefix hits on few-shot or shared-system-prompt workloads (recurrent-state) | §2.5 |
+| `/v1/chat/completions` without `top_k` fails `Fill::TopK` `domain: {"min": 0}` | §2.6 |
 | `kern run --probe-dir --probe-labels`: `prefix ... exceeds allocation` or stale chunk logits | §3.1 |
 | `kern run` / `kern bench` fails missing `tokenizer.json` on `tiktoken.model` checkpoints | §3.2 |
 | `kern bench` hits `HUNG` (600s), drops boundary scenario, or rejects `samples < 12` / replay | §3.3 |
@@ -75,6 +77,17 @@ Temporary field notes for known upstream `kern` runtime/CLI quirks observed on
   `median_kl_limit` to track real regressions above that fixed floor.
 - **Retire when**: N/A (inherent cuBLASLt tile selection across batch sizes).
 
+### 1.5 `e2e-logits` hardcodes `rows = 1` decode (cannot directly verify `round`)
+- **Symptom**: Running `kern test e2e-logits` on a speculative manifest only
+  exercises `decode` (`rows = 1`) and never invokes `round` (`rows > 1`).
+- **Cause**: `crates/kern-run/src/e2e.rs` hardcodes `p.forward(1, Rows::Const(1))`.
+- **Workaround**: Keep `e2e-logits` as the `rows = 1` anchor gate, and run an
+  explicit Same-Seed Golden Equivalence test (`rows = R` vs `rows = 1` across
+  greedy `T = 0.0` and stochastic `T > 0` with identical seed) to verify
+  speculative `round` correctness.
+- **Retire when**: Upstream adds `--rows` / speculative `round` verification to
+  `kern test e2e-logits`.
+
 ---
 
 ## 2. `kern-serve`, `kern-runtime` & Unified Memory
@@ -100,7 +113,7 @@ Temporary field notes for known upstream `kern` runtime/CLI quirks observed on
   (`order-9`) physical blocks in `Normal` memory, degrading the tail of the KV
   allocation to 4 KiB pages and triggering severe GPU TLB thrashing.
 - **Workaround**: Inspect `free -h` / `/proc/buddyinfo` (or `gpu_lock.py --telemetry`
-  `host_memory.normal_2m_plus_gib`) before blaming kernel code. Wait for kernel
+  / `gpu_gate.py telemetry` `host_memory.normal_2m_plus_gib`) before blaming kernel code. Wait for kernel
   memory reclaim or run large-KV guard checks cleanly after page cache settles.
 - **Retire when**: Runtime allocates huge-page-backed KV pools or host THP
   compaction keeps `order-9` headroom automatically.
@@ -136,6 +149,16 @@ Temporary field notes for known upstream `kern` runtime/CLI quirks observed on
 - **Workaround**: Account for this in cross-engine TTFT benchmarks (separate raw
   prefill latency from mid-prompt prefix-cache hit latency).
 - **Retire when**: Upstream adds optional periodic recurrent checkpointing.
+
+### 2.6 OpenAI `/v1/chat/completions` without `top_k` sends `-1` to `Fill::TopK`
+- **Symptom**: Stochastic requests omitting `top_k` fail immediately when the
+  manifest declares `domain: {"min": 0}` on the `Fill::TopK` input buffer.
+- **Cause**: The OpenAI frontend defaults omitted `top_k` to `-1`, and
+  `crates/kern-serve/src/ranks.rs` forwards `p.top_k` verbatim without clamping.
+- **Workaround**: Omit `min: 0` from the `Fill::TopK` buffer domain and treat
+  `top_k <= 0` as full-vocab (disabled) inside sampling kernels (or pass
+  explicit `top_k = vocab_size` in evaluation clients).
+- **Retire when**: Upstream clamps `p.top_k.max(0)` in `ranks.rs`.
 
 ---
 
@@ -183,14 +206,15 @@ Temporary field notes for known upstream `kern` runtime/CLI quirks observed on
 - **Retire when**: Upstream makes the watchdog configurable and warns loudly on
   dropped boundary scenarios.
 
-### 3.4 0-D scalar weight concatenation and `call` arg expressions
+### 3.4 0-D scalar weight concatenation and `call` arg `{"expr": ...}` wrapper
 - **Symptom**: Concatenating `N` 0-D scalar tensors (e.g., `weight_scale_2` of
-  shape `[]`) into a `[N]` buffer fails bind validation; writing `{"mul": ...}`
-  inside a `call` argument list fails `kern verify`.
+  shape `[]`) into a `[N]` buffer fails bind validation; writing bare `{"mul": ...}`
+  inside a `call` argument list fails with an opaque `untagged enum Arg` serde error.
 - **Cause**: The safetensors binder lifts 0-D scalars to 2-D `(1, 1)` (so axis-0
-  concat yields `[N, 1]`), and schema v7 supports arithmetic expressions only in
-  `grid`, not in `call` arguments.
-- **Workaround**: Declare concatenated scalar buffers as `[N, 1]` and pass raw
-  vars or integer constants into `call` args (compute products inside the kernel).
-- **Retire when**: Upstream supports 1-D `[N]` scalar concat or documents both
-  directly in `kern verify` diagnostics.
+  concat yields `[N, 1]`), and `call` args require wrapping arithmetic
+  expressions inside `{"expr": {"mul": [...]}}` (unlike `grid`, which takes bare
+  expressions).
+- **Workaround**: Declare concatenated scalar buffers as `[N, 1]`, and wrap
+  arithmetic `call` arguments in `{"expr": ...}` (or pass raw vars/constants).
+- **Retire when**: Upstream documents `Arg::Expr` and 0-D scalar lifting
+  explicitly in `kern verify` / deserialization diagnostics.
