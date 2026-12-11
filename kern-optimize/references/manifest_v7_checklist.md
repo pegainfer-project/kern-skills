@@ -46,6 +46,8 @@ Parsing is strict (`deny_unknown_fields`, duplicate object keys rejected).
   - `impl.launches`: `KernelLaunch` (`module`, `entry`, `block`, `grid`, optional
     `shared_mem`, `cluster`, `pdl`, `when`, `args` with `pack`/`tensormap`) or
     `ExternLaunch` (`entry: "extern:<name>"`, optional `algo`).
+  - Arithmetic expressions (`{"mul": ...}`, `{"ceil_div": ...}`) are valid in
+    `grid` only — `call` arguments accept buffers, vars, or scalar literals.
   - Runtime checks exact param byte sizes via `cuFuncGetParamInfo`, enforces
     `shared_mem <= 232_448`, `cluster <= 16`, `block <= 1024`, and scans
     peer-memory cubins with `cuobjdump -sass` to ban multicast TMA instructions.
@@ -62,14 +64,22 @@ Parsing is strict (`deny_unknown_fields`, duplicate object keys rejected).
    `position`, `slot`, `seq_len`, `tokens`), explicit sampling `fill` buffers
    (`temperature`, `top_k`, `top_p`, `min_p`, `seed`) for non-greedy sampling,
    and matching `batch` programs (`prefill`, `decode`).
-2. **Per-sequence `line_table` layout**: `line_table` (`[lines, max_seqs]`)
-   keeps static column stride `max_seqs` (never shrinks with dynamic `seqs`),
-   and slot `0` is permanently reserved as the null line — index directly by
-   `slot = line_table[layer * MAX_SEQS + seq]` without `slot - 1`.
-3. **Weight `bind` & transposes**: Every `weight` / `source` buffer must bind at
-   least one checkpoint tensor; inspect exact `safetensors` shapes first and use
-   a `derive` program for layout transforms.
-4. **Dynamic shared memory > 48 KB**: Declare `shared_mem` explicitly in the
+2. **Per-sequence `line_table` layout & null slot**: `line_table`
+   (`[lines, max_seqs]`) keeps static column stride `max_seqs` (never shrinks
+   with dynamic `seqs`), and slot `0` is permanently reserved as the null line
+   (used for CUDA Graph padding) — index directly by
+   `slot = line_table[layer * MAX_SEQS + seq]` without `slot - 1`, and guard
+   every state write with `if (slot <= 0) return;`.
+3. **Weight `bind`, 0-D scalars & transposes**: Every `weight` / `source` buffer
+   must bind at least one checkpoint tensor; inspect exact `safetensors` shapes
+   first and use a `derive` program for layout transforms. Concatenating `N`
+   0-D scalar tensors (shape `[]`) along axis 0 produces shape `[N, 1]`, not `[N]`.
+4. **Never scale static `grid` linearly with `max_context`**: On 128K–1M context
+   manifests, mapping `max_context` directly to a static `grid` dimension launches
+   thousands of empty early-return CTAs on short prompts. Use a fixed
+   SM-proportional grid dimension (e.g., `SM_count` or `2 * SM_count`) with an
+   in-kernel grid-stride loop.
+5. **Dynamic shared memory > 48 KB**: Declare `shared_mem` explicitly in the
    launch so `kern-runtime` sets `MAX_DYNAMIC_SHARED_SIZE_BYTES`.
-5. **Struct alignment & TMA descriptors**: Drive `pack` offsets from a host ABI
+6. **Struct alignment & TMA descriptors**: Drive `pack` offsets from a host ABI
    probe (`*_abi.cu`); 128-byte `tensormap` fields must be 64-byte aligned.
