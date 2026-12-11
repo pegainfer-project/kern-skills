@@ -23,7 +23,7 @@ atomically under `<repo>/.kern/optimize/` (gitignored).
   `PATH` (e.g., symlink into `~/.local/bin/`), or set `KERN_BIN` / pass
   `--kern-bin`. Scripts auto-resolve in order: `--kern-bin` -> `KERN_BIN` ->
   `PATH` -> sibling `../kern/target/release/kern`.
-- **Python 3.11+** (stdlib only - zero third-party Python dependencies).
+- **Python 3.11+** (stdlib only — zero third-party Python dependencies).
 - **Recommended companion skills** from
   [`kern-skills`](https://github.com/pegainfer-project/kern-skills):
   - `gpu-roofline` (practical `%SOL` ceilings & recoverable-time dispatch)
@@ -78,24 +78,29 @@ kern-optimize/
 │   ├── WORKER_TASK.md             # Worker lane protocol (re-read from disk every turn)
 │   └── DISPATCH_GUIDE.md          # Roofline-driven lane splitting guide
 ├── references/
-│   ├── state_schema.md            # `.kern/optimize/` directory and JSON/JSONL schemas
-│   ├── cubin_extraction.md        # 4-tier cubin & ABI extraction recipes (NVCC, Triton, CuTe DSL, CUPTI)
+│   ├── closing_docs.md            # Phase 3 `.kern/optimize/{report,roofline,pitfalls,trace}.md` spec
+│   ├── cubin_extraction.md        # AOT-first CUDA/PTX cubin compilation & optional fallback recipes
 │   ├── kern-bitlesson.md          # Known upstream kern CLI/runtime quirks & temporary workarounds
-│   └── manifest_v7_checklist.md   # kern schema v7 contract (`when`, `pdl`, `cluster`, `shared_mem`, `tensormap`)
+│   ├── manifest_v7_checklist.md   # kern schema v7 contract (`when`, `pdl`, `cluster`, `shared_mem`, `tensormap`)
+│   └── state_schema.md            # `.kern/optimize/` directory and JSON/JSONL schemas
 └── scripts/
-    ├── optctl.py                  # Atomic state machine CLI (init/status/spawn/submit/land/wait)
+    ├── optctl.py                  # Atomic state machine CLI (init/status/spawn/submit/land/wait/trace)
     ├── worker_supervisor.py       # Thin `hmz` supervisor with dynamic prompts & quota detection
-    ├── gpu_lock.py                # Read-only flock(2) sandbox-safe GPU lease & telemetry helper
-    └── eval_gate.py               # Thermal-prewarmed ABBA, guard, `kern test`, e2e-logits guardrails
+    ├── gpu_lock.py                # Read-only flock(2) sandbox-safe GPU lease, --peek, --wait-timeout & telemetry
+    ├── eval_gate.py               # Thermal-prewarmed ABBA, guard, `kern test`, e2e-logits guardrails
+    └── analyze_trace.py           # Multi-harness (agy/claude/codex + hmz + events.jsonl) telemetry script
 ```
 
 ## Key Engineering Guarantees
 
-1. **Sandbox-safe isolation**: Workers run in `git clone --shared` (private `.git`
-   for unrestricted commits/rebases) and synchronize on a pre-created
-   `.kern/optimize/gpu<id>.lock` opened read-only (`O_RDONLY` + `flock`).
+1. **Sandbox-safe isolation**: Workers run in `git clone --shared` (private `.git`,
+   writable `.kern-notes.md` / `.kern-pitfalls.md` / `.kern-submit/` inside
+   `repo/`) and synchronize on a pre-created `.kern/optimize/gpu<id>.lock` opened
+   read-only (`O_RDONLY` + `flock`, with `--peek` and `--wait-timeout` to prevent
+   idle watchdog kills during long `land` gates).
 2. **Never dirties `main`**: `optctl.py land` applies incremental lane commits
-   (`last_landed_sha..cand_sha`) inside an isolated scratch worktree under
+   (anchored at the newer of `merge-base(target, cand)` and `last_landed_sha`,
+   safe across worker rebases) inside an isolated scratch worktree under
    `.kern/optimize/land_tmp/`, advances `main` via `git merge --ff-only`, and
    swaps `bundles/current` with a POSIX atomic symlink replace.
 3. **No moving-baseline traps**: Each lane compares locally against its immutable
@@ -103,6 +108,10 @@ kern-optimize/
    `e2e-logits` against current `main` and the frozen `smoke_reference.parquet`.
 4. **Thermal & measurement hygiene**: `eval_gate.py ab` verifies no external GPU
    compute processes are running, pre-warms the GPU before Pair 1, interleaves
-   ABBA, enforces pair sign agreement, and flags SM clock drift. All `land`
-   diagnostic logs (`check.log`, `ab_verdict.json`, `e2e.log`) are archived
-   under `.kern/optimize/logs/`.
+   ABBA, enforces pair sign agreement, and logs SM clock + host unified-memory
+   telemetry. All `land` diagnostic logs (`check.log`, `ab_verdict.json`,
+   `e2e.log`) are archived under `.kern/optimize/logs/`.
+5. **Reproducible closing deliverables**: Phase 3 produces four orthogonal
+   documents under `.kern/optimize/` (`report.md`, `roofline.md`, `pitfalls.md`,
+   `trace.md`) backed by deterministic `optctl.py trace` telemetry across
+   `agy`, `claude`, `codex`, and `hmz`.

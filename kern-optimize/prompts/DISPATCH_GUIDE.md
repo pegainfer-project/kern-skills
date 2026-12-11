@@ -21,8 +21,10 @@ Use `gpu-roofline` verdicts directly:
 
 ## 2. Lane Count & Disjointness Rules
 
-- **Single GPU**: Spawn **2-3 concurrent lanes** (4 max). More lanes increase
-  `gpu0.lock` wait times without accelerating total throughput.
+- **Single GPU**: Spawn **2–3 concurrent lanes** (4 max). More lanes increase
+  `gpu0.lock` contention during serial `optctl.py land` transactions without
+  accelerating total throughput. Stagger multiple `spawn` / `resume-lanes`
+  launches by ~3s so `hmz` daemon startup does not race.
 - **Multi-GPU pool**: Scale up to `min(4, 2 * gpu_count)` lanes if workers hold
   separate GPU leases.
 - **Strict op & file disjointness**:
@@ -39,24 +41,30 @@ Keep each brief concise (< 50 lines) and concrete:
 1. **Target ops & current baseline**: exact op names, weighted ms, share %,
    measured `%SOL`, `bound` (HBM R/W, Tensor Core MMA, launch floor, gather), and
    recoverable ms.
-2. **Concrete optimization hypotheses**: 2–4 ranked ideas grounded in `KernelWiki`
-   / `kern-atlas` / hardware ceilings (e.g., fuse RMSNorm + FP8 quant, widen
-   vector loads, swap to CUTLASS/DeepGEMM tile, add `when` shape specialization
-   via `kern bench --candidate`, reduce register spills). High-ROI patterns to
-   consider:
-   - *Scope-gated prefill paths*: Restrict non-bit-exact prefill kernels to
+2. **Concrete optimization hypotheses**: 2–4 ranked ideas grounded in
+   `KernelWiki`, `gpu-roofline`, and `ncu-report-skill` (prefer clean,
+   self-contained AOT CUDA C++ / PTX + `kern` built-in `extern:` over heavy
+   vendored JIT libraries). High-ROI patterns to consider:
+   - *Load-time weight repacking (`derive`)*: repack low-bit weights/scales once
+     at startup to eliminate runtime bit-unpacking and SMEM bank conflicts.
+   - *Scope-gated prefill paths*: restrict non-bit-exact prefill kernels to
      large token counts via `when` so short prompts stay bit-exact while large
      chunks capture full speedup at minimal KL cost.
-   - *Speculative draft-head quantization*: On speculative/MTP draft heads
+   - *Speculative draft-head quantization*: on speculative/MTP draft heads
      verified by the target head, load-time derived low-bit weights with fused
      `argmax` cut draft bandwidth with zero target KL delta.
-   - *Precision-vs-bandwidth trade-offs*: Benchmark dequantize-to-FP16/BF16
+   - *Precision-vs-bandwidth trade-offs*: benchmark dequantize-to-FP16/BF16
      Tensor Core paths against native block-scaled low-bit MMA on sparse or
      small-group shapes before committing — dynamic activation quantization and
      padding can hurt both speed and accuracy.
-   - *Numerical stability*: Avoid narrow-exponent FP16 accumulators in strongly
-     decaying recurrences or long reductions; preserve FP32 exponent range.
+   - *Real-distribution validation*: for sparse attention (block overlap variance)
+     and MoE (Zipf expert skew), never rely solely on synthetic uniform
+     microbenchmarks; validate on real `serve.toml` text distributions early.
+   - *Numerical stability & reduction order*: avoid narrow-exponent FP16
+     accumulators in strongly decaying recurrences; preserve baseline/MMA
+     reduction order in deep MoE + recurrent stacks where 1–5 ULP flips Top-K
+     routing.
 3. **Explicit out-of-scope boundary**: list ops owned by sibling lanes so workers
    do not duplicate effort or cause conflicts.
-4. **Stop condition**: exact `%SOL` or ms target at which the worker should call
-   `optctl.py close-lane`.
+4. **Stop condition**: exact `%SOL` or ms target (or marginal net gain `< 0.2%`)
+   at which the worker should call `optctl.py close-lane`.
