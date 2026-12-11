@@ -25,7 +25,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from gpu_lock import gpu_lease, query_gpu_telemetry, run_with_timeout, wait_gpu_idle  # noqa: E402
+from gpu_lock import LOCK_BUSY_EXIT_CODE, LockTimeoutError, gpu_lease, query_gpu_telemetry, run_with_timeout, wait_gpu_idle  # noqa: E402
 
 
 def resolve_kern_bin(explicit: str = "", repo: Path | None = None) -> str:
@@ -355,6 +355,7 @@ def run_kern_check(
     out_prefix: Path,
     no_sweep: bool = False,
     timeout_s: int = 1800,
+    wait_timeout_s: float | None = None,
 ) -> dict[str, Any]:
     base_mf, base_k = _bundle_paths(base_bundle)
     cand_mf, cand_k = _bundle_paths(cand_bundle)
@@ -380,7 +381,7 @@ def run_kern_check(
     if no_sweep:
         cmd.append("--no-sweep")
 
-    with gpu_lease(lock_path, gpu=gpu):
+    with gpu_lease(lock_path, gpu=gpu, wait_timeout_s=wait_timeout_s):
         with out_log.open("w") as logf:
             rc = run_with_timeout(cmd, timeout_s=timeout_s, stdout=logf, stderr=subprocess.STDOUT)
     return {
@@ -407,6 +408,7 @@ def run_e2e_smoke(
     max_regret_20: int | None = None,
     check_idle: bool = True,
     timeout_s: int = 2400,
+    wait_timeout_s: float | None = None,
 ) -> dict[str, Any]:
     cand_mf, cand_k = _bundle_paths(cand_bundle)
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -427,7 +429,7 @@ def run_e2e_smoke(
     if kl_limit is not None:
         cmd.extend(["--kl", str(kl_limit)])
 
-    with gpu_lease(lock_path, gpu=gpu):
+    with gpu_lease(lock_path, gpu=gpu, wait_timeout_s=wait_timeout_s):
         if check_idle:
             wait_gpu_idle(gpu)
         with out_log.open("w") as logf:
@@ -518,6 +520,7 @@ def run_ab(
     guard_max_regress_pct: float = 2.0,
     check_idle: bool = True,
     timeout_s: int = 900,
+    wait_timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Run thermal-prewarmed interleaved ABBA benchmark under one GPU lease."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -526,9 +529,20 @@ def run_ab(
     ga_reports: list[dict[str, Any]] = []
     gb_reports: list[dict[str, Any]] = []
 
-    with gpu_lease(lock_path, gpu=gpu):
+    with gpu_lease(lock_path, gpu=gpu, wait_timeout_s=wait_timeout_s):
         if check_idle:
             wait_gpu_idle(gpu)
+        pre_telemetry = query_gpu_telemetry(gpu)
+        if guard_workload is not None:
+            hm = pre_telemetry.get("host_memory") if isinstance(pre_telemetry, dict) else None
+            if isinstance(hm, dict) and isinstance(hm.get("normal_2m_plus_gib"), (int, float)) and hm["normal_2m_plus_gib"] < 2.0:
+                print(
+                    f"[eval_gate] WARNING: low contiguous 2 MiB host memory ({hm['normal_2m_plus_gib']:.2f} GiB free, "
+                    f"page_cache={hm.get('page_cache_gib')} GiB, swap={hm.get('swap_used_gib')} GiB); "
+                    "large-KV guard benchmarks on unified memory may experience TLB thrashing.",
+                    file=sys.stderr,
+                    flush=True,
+                )
         if prewarm:
             # One short throwaway run on base to bring GPU clocks/temperature to steady state.
             _run_one_bench(
@@ -571,6 +585,8 @@ def run_ab(
                     )
                     (ga_reports if tag == "a" else gb_reports).append(grep)
 
+        post_telemetry = query_gpu_telemetry(gpu)
+
     verdict = compare_ab_runs(
         a_reports,
         b_reports,
@@ -581,7 +597,8 @@ def run_ab(
     )
     verdict["pairs"] = pairs
     verdict["prewarm"] = prewarm
-    verdict["post_telemetry"] = query_gpu_telemetry(gpu)
+    verdict["pre_telemetry"] = pre_telemetry
+    verdict["post_telemetry"] = post_telemetry
     (out_dir / "ab_verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
     return verdict
 
@@ -609,6 +626,7 @@ def main() -> None:
     sp_check.add_argument("--lock", required=True)
     sp_check.add_argument("--out", required=True)
     sp_check.add_argument("--no-sweep", action="store_true")
+    sp_check.add_argument("--wait-timeout", type=float, default=None, help=f"Max seconds to wait for GPU lock before exiting {LOCK_BUSY_EXIT_CODE}")
     sp_check.add_argument("--kern-bin", default="")
 
     sp_e2e = sub.add_parser("e2e-smoke", help="Run kern test e2e-logits against frozen anchor")
@@ -624,6 +642,7 @@ def main() -> None:
     sp_e2e.add_argument("--max-regret-10", type=int, default=None)
     sp_e2e.add_argument("--max-regret-20", type=int, default=None)
     sp_e2e.add_argument("--allow-busy-gpu", action="store_true")
+    sp_e2e.add_argument("--wait-timeout", type=float, default=None, help=f"Max seconds to wait for GPU lock before exiting {LOCK_BUSY_EXIT_CODE}")
     sp_e2e.add_argument("--kern-bin", default="")
 
     sp_ab = sub.add_parser("ab", help="Run thermal-prewarmed ABBA benchmark")
@@ -641,6 +660,7 @@ def main() -> None:
     sp_ab.add_argument("--gain-threshold", type=float, default=-0.5)
     sp_ab.add_argument("--guard-max-regress", type=float, default=2.0)
     sp_ab.add_argument("--allow-busy-gpu", action="store_true")
+    sp_ab.add_argument("--wait-timeout", type=float, default=None, help=f"Max seconds to wait for GPU lock before exiting {LOCK_BUSY_EXIT_CODE}")
     sp_ab.add_argument("--kern-bin", default="")
 
     args = ap.parse_args()
@@ -659,58 +679,73 @@ def main() -> None:
     kern_bin = resolve_kern_bin(args.kern_bin)
 
     if args.cmd == "check":
-        res = run_kern_check(
-            kern_bin=kern_bin,
-            base_bundle=Path(args.base),
-            cand_bundle=Path(args.cand),
-            weights=args.weights,
-            tokenizer=args.tokenizer,
-            gpu=args.gpu,
-            capacity=args.capacity,
-            lock_path=Path(args.lock),
-            out_prefix=Path(args.out),
-            no_sweep=args.no_sweep,
-        )
+        try:
+            res = run_kern_check(
+                kern_bin=kern_bin,
+                base_bundle=Path(args.base),
+                cand_bundle=Path(args.cand),
+                weights=args.weights,
+                tokenizer=args.tokenizer,
+                gpu=args.gpu,
+                capacity=args.capacity,
+                lock_path=Path(args.lock),
+                out_prefix=Path(args.out),
+                no_sweep=args.no_sweep,
+                wait_timeout_s=args.wait_timeout,
+            )
+        except LockTimeoutError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(LOCK_BUSY_EXIT_CODE)
         print(json.dumps(res, indent=2))
         sys.exit(res["rc"])
 
     if args.cmd == "e2e-smoke":
-        res = run_e2e_smoke(
-            kern_bin=kern_bin,
-            cand_bundle=Path(args.cand),
-            weights=args.weights,
-            reference_parquet=Path(args.reference),
-            gpu=args.gpu,
-            lock_path=Path(args.lock),
-            out_prefix=Path(args.out),
-            kl_limit=args.kl,
-            median_kl_limit=args.median_kl,
-            max_regret_05=args.max_regret_05,
-            max_regret_10=args.max_regret_10,
-            max_regret_20=args.max_regret_20,
-            check_idle=not args.allow_busy_gpu,
-        )
+        try:
+            res = run_e2e_smoke(
+                kern_bin=kern_bin,
+                cand_bundle=Path(args.cand),
+                weights=args.weights,
+                reference_parquet=Path(args.reference),
+                gpu=args.gpu,
+                lock_path=Path(args.lock),
+                out_prefix=Path(args.out),
+                kl_limit=args.kl,
+                median_kl_limit=args.median_kl,
+                max_regret_05=args.max_regret_05,
+                max_regret_10=args.max_regret_10,
+                max_regret_20=args.max_regret_20,
+                check_idle=not args.allow_busy_gpu,
+                wait_timeout_s=args.wait_timeout,
+            )
+        except LockTimeoutError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(LOCK_BUSY_EXIT_CODE)
         print(json.dumps(res, indent=2))
         sys.exit(0 if res["pass"] else (res["rc"] or 1))
 
     if args.cmd == "ab":
-        verdict = run_ab(
-            kern_bin=kern_bin,
-            base_bundle=Path(args.base),
-            cand_bundle=Path(args.cand),
-            workload=Path(args.workload),
-            guard_workload=Path(args.guard) if args.guard else None,
-            weights=args.weights,
-            tokenizer=args.tokenizer,
-            gpu=args.gpu,
-            lock_path=Path(args.lock),
-            out_dir=Path(args.out_dir),
-            pairs=args.pairs,
-            prewarm=not args.no_prewarm,
-            gain_threshold_pct=args.gain_threshold,
-            guard_max_regress_pct=args.guard_max_regress,
-            check_idle=not args.allow_busy_gpu,
-        )
+        try:
+            verdict = run_ab(
+                kern_bin=kern_bin,
+                base_bundle=Path(args.base),
+                cand_bundle=Path(args.cand),
+                workload=Path(args.workload),
+                guard_workload=Path(args.guard) if args.guard else None,
+                weights=args.weights,
+                tokenizer=args.tokenizer,
+                gpu=args.gpu,
+                lock_path=Path(args.lock),
+                out_dir=Path(args.out_dir),
+                pairs=args.pairs,
+                prewarm=not args.no_prewarm,
+                gain_threshold_pct=args.gain_threshold,
+                guard_max_regress_pct=args.guard_max_regress,
+                check_idle=not args.allow_busy_gpu,
+                wait_timeout_s=args.wait_timeout,
+            )
+        except LockTimeoutError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(LOCK_BUSY_EXIT_CODE)
         print(json.dumps(verdict, indent=2))
         sys.exit(0 if verdict["win"] else 1)
 

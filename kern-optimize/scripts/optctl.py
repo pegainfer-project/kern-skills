@@ -8,7 +8,7 @@ All orchestration state lives on disk under `<repo>/.kern/optimize/`:
   - `queue.jsonl`: worker -> orchestrator submission queue
   - `HISTORY.md`: human-readable landing log
   - `bundles/<sha12>/` + `bundles/current` (POSIX atomic symlink)
-  - `lanes/<lane>/`: `git clone --shared` repo, `brief.md`, `control.json`, `inbox.jsonl`, `notes.md`
+  - `lanes/<lane>/`: `git clone --shared` repo (with writable `.kern-notes.md` / `.kern-pitfalls.md`), `brief.md`, `control.json`, `inbox.jsonl`
 
 Every mutating command acquires `.kern/optimize/state.lock` and writes `state.json`
 via temp-file + `os.replace`, guaranteeing crash- and quota-resumability across
@@ -41,6 +41,7 @@ from eval_gate import resolve_kern_bin, run_ab, run_e2e_smoke, run_kern_check, s
 from gpu_lock import ensure_lockfile, gpu_lease, run_with_timeout, wait_gpu_idle  # noqa: E402
 
 SUPERVISOR = SCRIPT_DIR / "worker_supervisor.py"
+TRACE_ANALYZER = SCRIPT_DIR / "analyze_trace.py"
 OPT_REL = Path(".kern") / "optimize"
 
 
@@ -332,9 +333,11 @@ def cmd_init(args: argparse.Namespace) -> None:
         weights = list(t.get("weights", []))
         tokenizer = tokenizer or t.get("tokenizer", "")
     if not tokenizer and weights:
-        cand_tok = Path(weights[0]) / "tokenizer.json"
-        if cand_tok.is_file():
-            tokenizer = str(cand_tok)
+        for rel in ("tokenizer.json", "tokenizer-compat/tokenizer.json"):
+            cand_tok = Path(weights[0]).expanduser() / rel
+            if cand_tok.is_file():
+                tokenizer = str(cand_tok)
+                break
 
     workload = args.workload or ("workloads/serve.toml" if (repo / "workloads/serve.toml").is_file() else "workload.toml")
     guard = args.guard or ("workloads/guard.toml" if (repo / "workloads/guard.toml").is_file() else "")
@@ -751,6 +754,45 @@ def _touch_budget(state: dict[str, Any]) -> None:
     budget["last_tick_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+LANE_EXCLUDES = (
+    ".kern/",
+    ".kern-submit/",
+    ".kern-notes.md",
+    ".kern-pitfalls.md",
+    ".kern-closed.json",
+    "build/",
+    "artifacts/",
+    "out/",
+)
+
+
+def _ensure_lane_workspace(lane_dir: Path, lane: str) -> None:
+    """Idempotently ensure git excludes and writable in-repo notes/pitfalls files exist."""
+    lane_repo = lane_dir / "repo"
+    if (lane_repo / ".git").exists():
+        excl = Path(git_out(lane_repo, "rev-parse", "--git-path", "info/exclude"))
+        if not excl.is_absolute():
+            excl = lane_repo / excl
+        excl.parent.mkdir(parents=True, exist_ok=True)
+        existing = {line.strip() for line in excl.read_text().splitlines()} if excl.is_file() else set()
+        missing = [pat for pat in LANE_EXCLUDES if pat not in existing]
+        if missing:
+            with excl.open("a") as f:
+                f.write("\n" + "\n".join(missing) + "\n")
+
+    if lane_repo.is_dir():
+        notes = lane_repo / ".kern-notes.md"
+        if not notes.is_file():
+            legacy_notes = lane_dir / "notes.md"
+            if legacy_notes.is_file():
+                notes.write_text(legacy_notes.read_text())
+            else:
+                notes.write_text(f"# Experiment Notes: `{lane}`\n\n")
+        pitfalls = lane_repo / ".kern-pitfalls.md"
+        if not pitfalls.is_file():
+            pitfalls.write_text(f"# Pitfalls Log: `{lane}`\n\n")
+
+
 def _setup_shared_clone(main_repo: Path, lane_repo: Path, branch: str, base_sha: str) -> None:
     if (lane_repo / ".git").exists():
         return
@@ -767,13 +809,6 @@ def _setup_shared_clone(main_repo: Path, lane_repo: Path, branch: str, base_sha:
     git(lane_repo, "config", "kern-opt.main", str(main_repo))
 
     _init_local_submodules(main_repo, lane_repo)
-
-    excl = Path(git_out(lane_repo, "rev-parse", "--git-path", "info/exclude"))
-    if not excl.is_absolute():
-        excl = lane_repo / excl
-    excl.parent.mkdir(parents=True, exist_ok=True)
-    with excl.open("a") as f:
-        f.write("\n.kern/\n.kern-submit/\nbuild/\nartifacts/\nout/\n")
 
 
 def _launch_lane_tmux(repo: Path, odir: Path, cfg: dict[str, Any], lane: str, duration_s: int) -> None:
@@ -835,11 +870,12 @@ def cmd_spawn(args: argparse.Namespace) -> None:
             f"- Assigned op scope: `{args.scope}`\n\n"
             f"{brief_text.strip()}\n"
         )
-        notes = lane_dir / "notes.md"
-        if not notes.is_file():
-            notes.write_text(f"# Experiment Notes: `{args.lane}`\n\n")
+        # Keep worker-writable notes and pitfall logs inside `<lane>/repo/` so
+        # directory-scoped sandboxes never fail with permission denied on `../`.
+        _ensure_lane_workspace(lane_dir, args.lane)
         (lane_dir / "inbox.jsonl").touch(exist_ok=True)
         (lane_dir / "closed.json").unlink(missing_ok=True)
+        (lane_dir / "repo" / ".kern-closed.json").unlink(missing_ok=True)
 
         if not args.no_launch:
             _launch_lane_tmux(repo, odir, cfg, args.lane, duration_s)
@@ -871,7 +907,7 @@ def cmd_resume_lanes(args: argparse.Namespace) -> None:
     duration_s = int(args.minutes * 60)
 
     resumed: list[str] = []
-    stagger = max(0.0, float(getattr(args, "stagger", 2.0)))
+    stagger = max(0.0, float(getattr(args, "stagger", 3.0)))
     with state_lock(odir):
         state = load_state(odir)
         targets = [args.lane] if args.lane else list(state.get("lanes", {}).keys())
@@ -886,6 +922,10 @@ def cmd_resume_lanes(args: argparse.Namespace) -> None:
                 raise SystemExit(f"unknown lane: {name}")
         for idx, name in enumerate(to_launch):
             info = state["lanes"][name]
+            lane_dir = odir / "lanes" / name
+            _ensure_lane_workspace(lane_dir, name)
+            (lane_dir / "closed.json").unlink(missing_ok=True)
+            (lane_dir / "repo" / ".kern-closed.json").unlink(missing_ok=True)
             if not args.no_launch:
                 if idx > 0 and stagger > 0:
                     time.sleep(stagger)
@@ -1069,16 +1109,24 @@ def _cmd_land_locked(repo: Path, odir: Path, cfg: dict[str, Any], args: argparse
         git(repo, "worktree", "add", "-q", "-b", land_branch, str(tree), target_branch)
         _init_local_submodules(repo, tree, extra_sources=[lane_repo])
 
-        # Apply only the incremental commits since this lane's last landed commit (or merge-base)
-        # so commit 2 on an un-rebased lane never self-conflicts with its own already-landed commit 1.
-        pick_base = ""
+        # Apply only incremental commits on top of the newer of `merge-base(target, cand)`
+        # and `lane_last_landed`. Using `mb` when `lane_last_landed` is already an ancestor
+        # of `mb` prevents self-conflicts when a worker rebases onto latest `target_branch`
+        # before its first landing (or between landings).
+        mb_proc = git(tree, "merge-base", target_branch, cand_sha, check=False)
+        mb_sha = mb_proc.stdout.strip() if mb_proc.returncode == 0 else ""
+
+        pick_base = mb_sha
         if lane_last_landed:
-            anc = git(tree, "merge-base", "--is-ancestor", lane_last_landed, cand_sha, check=False)
-            if anc.returncode == 0:
+            is_cand_anc = git(tree, "merge-base", "--is-ancestor", lane_last_landed, cand_sha, check=False).returncode == 0
+            is_mb_anc = (
+                bool(mb_sha)
+                and git(tree, "merge-base", "--is-ancestor", lane_last_landed, mb_sha, check=False).returncode == 0
+            )
+            # Only anchor on `lane_last_landed` when the lane stacked commit 2+ on top of its
+            # own un-rebased commit 1 (strictly ahead of `merge-base(target_branch, cand)`).
+            if is_cand_anc and not is_mb_anc:
                 pick_base = lane_last_landed
-        if not pick_base:
-            mb = git(tree, "merge-base", target_branch, cand_sha, check=False)
-            pick_base = mb.stdout.strip() if mb.returncode == 0 else ""
 
         if pick_base and pick_base != cand_sha:
             cp = git(tree, "cherry-pick", "-n", f"{pick_base}..{cand_sha}", check=False)
@@ -1419,8 +1467,10 @@ def cmd_close_lane(args: argparse.Namespace) -> None:
             save_state(odir, state)
             log_event(odir, "lane_closed", lane=args.lane, reason=args.reason)
     except PermissionError:
-        # Fallback inside read-only sandbox: drop sentinel inside lane's own repo.
-        (Path.cwd() / ".kern-closed.json").write_text(json.dumps(payload, indent=2) + "\n")
+        # Fallback inside read-only sandbox: drop sentinel at lane repo root (even if invoked from a subdir).
+        lane_repo = lane_dir / "repo"
+        dst_root = lane_repo if lane_repo.is_dir() else Path.cwd()
+        (dst_root / ".kern-closed.json").write_text(json.dumps(payload, indent=2) + "\n")
     print(f"closed lane `{args.lane}`: {args.reason}")
 
 
@@ -1524,6 +1574,28 @@ def cmd_mark_lane(args: argparse.Namespace) -> None:
         log_event(odir, f"lane_{args.status}", lane=args.lane, detail=args.detail)
 
 
+def cmd_trace(args: argparse.Namespace) -> None:
+    repo = resolve_main_repo(args.repo)
+    cmd = [sys.executable, str(TRACE_ANALYZER), "--repo", str(repo), "--mode", "optimize"]
+    if args.since:
+        cmd.extend(["--since", args.since])
+    if args.until:
+        cmd.extend(["--until", args.until])
+    if args.harness:
+        cmd.extend(["--harness", args.harness])
+    for s in args.session or []:
+        cmd.extend(["--session", s])
+    for t in args.transcript or []:
+        cmd.extend(["--transcript", t])
+    if args.out:
+        cmd.extend(["--out", args.out])
+    if args.json_out:
+        cmd.extend(["--json-out", args.json_out])
+    rc = subprocess.run(cmd, check=False).returncode
+    if rc != 0:
+        sys.exit(rc)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo", default=None, help="Path to main model repository")
@@ -1575,7 +1647,7 @@ def main() -> None:
     sp_resume = sub.add_parser("resume-lanes", help="Respawn interrupted or quota-paused lanes")
     sp_resume.add_argument("--lane", default="")
     sp_resume.add_argument("--minutes", type=int, default=90)
-    sp_resume.add_argument("--stagger", type=float, default=2.0, help="Seconds between launching multiple lanes")
+    sp_resume.add_argument("--stagger", type=float, default=3.0, help="Seconds between launching multiple lanes")
     sp_resume.add_argument("--no-launch", action="store_true")
 
     sp_submit = sub.add_parser("submit", help="Enqueue a verified local commit from a worker lane")
@@ -1620,6 +1692,15 @@ def main() -> None:
     sp_wait.add_argument("--timeout", type=int, default=300)
     sp_wait.add_argument("--poll", type=int, default=5)
 
+    sp_trace = sub.add_parser("trace", help="Generate deterministic trace & efficiency telemetry from logs/transcripts")
+    sp_trace.add_argument("--since", default="")
+    sp_trace.add_argument("--until", default="")
+    sp_trace.add_argument("--harness", default="auto", choices=("auto", "agy", "claude", "codex", "none"))
+    sp_trace.add_argument("--session", action="append", default=[])
+    sp_trace.add_argument("--transcript", action="append", default=[])
+    sp_trace.add_argument("--out", default="", help="Output Markdown path (default: stdout)")
+    sp_trace.add_argument("--json-out", default="", help="Optional structured JSON output path")
+
     sp_mark = sub.add_parser("_mark-lane", help=argparse.SUPPRESS)
     sp_mark.add_argument("--lane", required=True)
     sp_mark.add_argument("--status", required=True)
@@ -1638,6 +1719,7 @@ def main() -> None:
         "retire": cmd_retire,
         "stop": cmd_stop,
         "wait": cmd_wait,
+        "trace": cmd_trace,
         "_mark-lane": cmd_mark_lane,
     }
     dispatch[args.cmd](args)

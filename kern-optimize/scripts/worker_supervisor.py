@@ -3,7 +3,7 @@
 
 Fixes three failure modes observed in raw tmux + hmz loops:
   1. Frozen prompts: passes a static bootstrap prompt instructing the worker to
-     re-read `brief.md`, `notes.md`, and `inbox.jsonl` from disk on every turn.
+     re-read `brief.md`, `.kern-notes.md`, and `inbox.jsonl` from disk on every turn.
   2. Orphan GPU subprocesses: launches `hmz` in its own process group and kills
      the full group on SIGTERM/SIGINT or lane retirement.
   3. Quota vs. completion confusion: inspects exit code and `.session.log` tail
@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -112,15 +113,21 @@ def build_bootstrap_prompt(
         f"1. Worker protocol: `{task_file}`\n"
         f"2. Lane brief & target ops: `{lane_dir / 'brief.md'}`\n"
         f"3. Orchestrator inbox (land/reject/rebase notices): `{lane_dir / 'inbox.jsonl'}`\n"
-        f"4. Your persistent experiment log: `{lane_dir / 'notes.md'}`\n"
-        f"5. Shared optimization config: `{main_repo / '.kern' / 'optimize' / 'config.toml'}`\n\n"
+        f"4. Your persistent experiment log (writable inside repo, git-excluded): `{lane_dir / 'repo' / '.kern-notes.md'}`\n"
+        f"5. Incremental pitfall log (append non-trivial bugs/gotchas as you solve them): `{lane_dir / 'repo' / '.kern-pitfalls.md'}`\n"
+        f"6. Shared optimization config: `{main_repo / '.kern' / 'optimize' / 'config.toml'}`\n\n"
         f"Tooling:\n"
         f"- Submit a verified commit: `python3 {OPTCTL} submit --lane {lane} --title \"<summary>\" --quick-delta <pct>`\n"
         f"- Signal roofline saturation: `python3 {OPTCTL} close-lane --lane {lane} --reason \"<why CLOSED>\"`\n"
         f"- Evaluation helpers (check / ab / score): `python3 {SCRIPT_DIR / 'eval_gate.py'} --help`\n"
-        f"- Exclusive GPU lock wrapper: `python3 {SCRIPT_DIR / 'gpu_lock.py'} --lock {lock_path} --gpu {gpu} -- <cmd>`\n"
+        f"- Exclusive GPU lock wrapper (use `--wait-timeout 300` or `--peek` so you never stall idle on a 25m land): "
+        f"`python3 {SCRIPT_DIR / 'gpu_lock.py'} --lock {lock_path} --gpu {gpu} --wait-timeout 300 -- <cmd>`\n"
         f"Follow `{task_file}` strictly. Stop immediately if `{lane_dir / 'control.json'}` no longer says `run`."
     )
+
+
+def _sandbox_closed(work_repo: Path) -> bool:
+    return (work_repo / ".kern-closed.json").is_file()
 
 
 def main() -> None:
@@ -197,18 +204,39 @@ def main() -> None:
             )
             hmz_pid_path.write_text(f"{proc.pid}\n")
             assert proc.stdout is not None
+            stdout_fd = proc.stdout.fileno()
             try:
-                for chunk in iter(lambda: proc.stdout.read(4096), b""):
-                    logf.write(chunk)
-                    logf.flush()
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.buffer.flush()
-                    if read_control(lane_dir) != "run" and proc.poll() is None:
+                while True:
+                    if terminated_by_signal:
+                        break
+                    if (read_control(lane_dir) != "run" or _sandbox_closed(work_repo)) and proc.poll() is None:
                         try:
                             os.killpg(proc.pid, signal.SIGTERM)
                         except ProcessLookupError:
                             pass
                         break
+                    try:
+                        ready, _, _ = select.select([stdout_fd], [], [], 2.0)
+                    except InterruptedError:
+                        if terminated_by_signal:
+                            break
+                        continue
+                    if not ready:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    try:
+                        chunk = os.read(stdout_fd, 4096)
+                    except InterruptedError:
+                        if terminated_by_signal:
+                            break
+                        continue
+                    if not chunk:
+                        break
+                    logf.write(chunk)
+                    logf.flush()
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
             finally:
                 try:
                     rc = proc.wait(timeout=15)
@@ -223,8 +251,20 @@ def main() -> None:
         sup_pid_path.unlink(missing_ok=True)
 
     desired = read_control(lane_dir)
-    if (lane_dir / "closed.json").is_file() or desired == "closed":
-        mark_lane(main_repo, args.lane, "closed", "worker marked lane closed")
+    if (lane_dir / "closed.json").is_file() or _sandbox_closed(work_repo) or desired == "closed":
+        reason = "worker marked lane closed"
+        closed_drop = work_repo / ".kern-closed.json"
+        if closed_drop.is_file():
+            try:
+                cdata = json.loads(closed_drop.read_text())
+                reason = str(cdata.get("reason") or reason)
+            except Exception:
+                pass
+            try:
+                closed_drop.unlink(missing_ok=True)
+            except OSError:
+                pass
+        mark_lane(main_repo, args.lane, "closed", reason)
         return
     if desired == "retire":
         mark_lane(main_repo, args.lane, "retired", "retired by orchestrator")

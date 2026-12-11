@@ -31,12 +31,33 @@ import time
 from typing import Any, Iterator
 
 LEASE_ENV = "KERN_OPT_GPU_LEASE"
+LOCK_BUSY_EXIT_CODE = 75  # EX_TEMPFAIL: lock busy / wait-timeout exceeded
+
+
+class LockTimeoutError(TimeoutError):
+    """Raised when `gpu_lease` cannot acquire the lock within `wait_timeout_s`."""
 
 
 def ensure_lockfile(lock_path: Path) -> None:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if not lock_path.exists():
         lock_path.touch(exist_ok=True)
+
+
+def peek_lock(lock_path: Path) -> bool:
+    """Return True if `lock_path` is currently held by another process (non-blocking)."""
+    if not lock_path.exists():
+        return False
+    fd = os.open(str(lock_path), os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -46,6 +67,7 @@ def gpu_lease(
     *,
     set_cuda_visible: bool = False,
     heartbeat_s: float = 30.0,
+    wait_timeout_s: float | None = None,
 ) -> Iterator[None]:
     """Acquire exclusive flock on `lock_path` (reentrant for the same lock).
 
@@ -77,13 +99,25 @@ def gpu_lease(
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                waited = time.monotonic() - wait_start
+                if waited >= 1.0:
+                    print(
+                        f"[gpu_lock] acquired {lock_path.name} after {waited:.1f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 break
             except BlockingIOError:
                 now = time.monotonic()
+                elapsed = now - wait_start
+                if wait_timeout_s is not None and elapsed >= wait_timeout_s:
+                    raise LockTimeoutError(
+                        f"[gpu_lock] timed out waiting for {lock_path.name} after {elapsed:.1f}s "
+                        "(GPU busy; pivot to CPU work and retry later)"
+                    )
                 if heartbeat_s > 0 and (now - last_beat) >= heartbeat_s:
-                    elapsed = int(now - wait_start)
                     print(
-                        f"[gpu_lock] waiting for {lock_path.name} ({elapsed}s elapsed)...",
+                        f"[gpu_lock] waiting for {lock_path.name} ({int(elapsed)}s elapsed)...",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -198,6 +232,53 @@ def wait_gpu_idle(gpu: str = "0", *, timeout_s: int = 120, poll_s: float = 5.0) 
         time.sleep(poll_s)
 
 
+def query_host_memory() -> dict[str, Any]:
+    """Read Linux MemAvailable, Cached, SwapUsed, and Normal-zone 2 MiB+ contiguous pages.
+
+    Adapts to the host kernel page size (4 KiB / 16 KiB / 64 KiB). Useful on
+    unified-memory hosts (e.g., GB10 / Grace-Hopper / Grace-Blackwell) to detect
+    page-cache pressure or 2 MiB huge-page fragmentation before large-KV benchmarks.
+    """
+    info: dict[str, Any] = {}
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        kv: dict[str, int] = {}
+        for line in meminfo.read_text(errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                kv[parts[0].rstrip(":")] = int(parts[1])  # KiB
+        if "MemTotal" in kv:
+            info["mem_total_gib"] = round(kv["MemTotal"] / (1024 * 1024), 2)
+        if "MemAvailable" in kv:
+            info["mem_available_gib"] = round(kv["MemAvailable"] / (1024 * 1024), 2)
+        if "Cached" in kv:
+            info["page_cache_gib"] = round(kv["Cached"] / (1024 * 1024), 2)
+        if "SwapTotal" in kv and "SwapFree" in kv:
+            info["swap_used_gib"] = round((kv["SwapTotal"] - kv["SwapFree"]) / (1024 * 1024), 2)
+
+    buddy = Path("/proc/buddyinfo")
+    if buddy.is_file():
+        try:
+            page_kib = max(4, os.sysconf("SC_PAGESIZE") // 1024)
+        except (AttributeError, ValueError, OSError):
+            page_kib = 4
+        info["page_size_kib"] = page_kib
+        # Minimum buddy order whose block size is >= 2 MiB (2048 KiB):
+        # 4 KiB pages -> order 9, 16 KiB -> order 7, 64 KiB -> order 5.
+        min_order_2m = 0
+        while (page_kib << min_order_2m) < 2048:
+            min_order_2m += 1
+        order2m_plus_mib = 0.0
+        for line in buddy.read_text(errors="replace").splitlines():
+            if "Normal" not in line:
+                continue
+            nums = [int(t) for t in line.split() if t.isdigit()]
+            for order in range(min_order_2m, len(nums)):
+                order2m_plus_mib += nums[order] * (page_kib * (1 << order) / 1024.0)
+        info["normal_2m_plus_gib"] = round(order2m_plus_mib / 1024.0, 2)
+    return info
+
+
 def query_gpu_telemetry(gpu: str = "0") -> dict[str, Any]:
     """Return current SM clock, mem clock, temp, power draw via nvidia-smi."""
     gpu_id = gpu.split(",")[0].strip() or "0"
@@ -224,6 +305,9 @@ def query_gpu_telemetry(gpu: str = "0") -> dict[str, Any]:
             out[k] = float(v)
         except ValueError:
             out[k] = v
+    host_mem = query_host_memory()
+    if host_mem:
+        out["host_memory"] = host_mem
     return out
 
 
@@ -232,8 +316,19 @@ def main() -> None:
     ap.add_argument("--lock", required=True, help="Path to shared GPU lockfile")
     ap.add_argument("--gpu", default="0", help="GPU index or comma list")
     ap.add_argument("--set-cuda-visible", action="store_true", help="Export CUDA_VISIBLE_DEVICES=<gpu> (only for tools without --gpu)")
-    ap.add_argument("--timeout", type=int, default=3600, help="Hard timeout in seconds")
-    ap.add_argument("--telemetry", action="store_true", help="Print GPU telemetry JSON and exit")
+    ap.add_argument("--timeout", type=int, default=3600, help="Hard command timeout in seconds")
+    ap.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=None,
+        help=f"Max seconds to wait for lock acquisition before exiting {LOCK_BUSY_EXIT_CODE} (default: wait indefinitely)",
+    )
+    ap.add_argument(
+        "--peek",
+        action="store_true",
+        help=f"Non-blocking check whether the lock is currently held (exits 0 if free, {LOCK_BUSY_EXIT_CODE} if busy)",
+    )
+    ap.add_argument("--telemetry", action="store_true", help="Print GPU & host memory telemetry JSON and exit")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     args = ap.parse_args()
 
@@ -241,14 +336,28 @@ def main() -> None:
         print(json.dumps(query_gpu_telemetry(args.gpu), indent=2))
         return
 
+    if args.peek:
+        busy = peek_lock(Path(args.lock))
+        print(json.dumps({"lock": args.lock, "busy": busy}))
+        sys.exit(LOCK_BUSY_EXIT_CODE if busy else 0)
+
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
         ap.error("provide command after --")
 
-    with gpu_lease(Path(args.lock), gpu=args.gpu, set_cuda_visible=args.set_cuda_visible):
-        rc = run_with_timeout(cmd, timeout_s=args.timeout)
+    try:
+        with gpu_lease(
+            Path(args.lock),
+            gpu=args.gpu,
+            set_cuda_visible=args.set_cuda_visible,
+            wait_timeout_s=args.wait_timeout,
+        ):
+            rc = run_with_timeout(cmd, timeout_s=args.timeout)
+    except LockTimeoutError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(LOCK_BUSY_EXIT_CODE)
     sys.exit(rc)
 
 
