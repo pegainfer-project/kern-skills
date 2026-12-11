@@ -70,20 +70,45 @@ reasoning, `T = 0.8` / `1.0` open generation) on the actual checkpoint:
 ### Lane 1B: Draft & Verification Primitives
 Choose the verification paradigm from first principles:
 - **Exact-Match tree verification**:
-  - Zero draft-distribution `q[V]` HBM traffic (ideal for fused low-bit draft
-    `lm_head` kernels that never materialize `logits[V]`).
+  - Zero draft-distribution `q` HBM traffic (ideal for fused low-bit draft
+    `lm_head` kernels that never materialize `logits[V]`, or greedy `T = 0`
+    where Exact-Match and Rejection Sampling are mathematically identical).
   - Upgrade draft `lm_head` from argmax to fused **Top-K + online safe-softmax**
-    at near-zero extra latency (`0 B` extra weight read) so a static single-graph
-    tree builder can dynamically allocate slots across chain vs. sibling forks.
+    (or reuse an existing parallel block-draft candidate selector) at near-zero
+    extra latency so a single-graph tree builder dynamically allocates the fixed
+    `M`-slot budget between deep chains (high confidence) and shallow forks
+    (low confidence).
   - Lossless at every temperature as long as the draft tree is fixed before
     target sampling and per-node RNG seeds align to logical depth `P + depth[i]`.
-- **Stochastic Rejection Sampling (Leviathan / SpecInfer residual)**:
-  - Higher theoretical `AL` under high-entropy stochastic sampling (`T >= 0.8`)
-    when draft and target distributions align (`q ≈ p` approaches `100%`
-    acceptance vs. `p(x_1)` for linear Exact-Match).
-  - Requires materializing full or Top-K-sparse `q` to draw from residual
-    `norm(max(0, p - q))` on rejection — explicitly benchmark whether the extra
-    `AL` beats the added HBM traffic and sampling latency.
+- **Top-K Truncated Lossless Tree Rejection Sampling (`O(K)` register residual)**:
+  - Higher theoretical `AL` under medium/high-entropy stochastic sampling
+    (`T >= 0.6`) when draft and target distributions align (`q ≈ p` approaches
+    `100%` acceptance vs. `p(x_1)` for Exact-Match).
+  - **Draft vs. Verify split**: Draft must sample candidate siblings *without
+    replacement* from truncated normalized `q_topK` (typically `K = 16`, only
+    `K * 8 B` = `128 B/slot` vs. `800 KB/slot` for full 200k `q[V]`) — note that
+    argmax/one-hot `q` collapses rejection sampling back to Exact-Match. Verify
+    keeps full-vocab target `p[V]` (strictly normalized after `temp -> top_k ->
+    top_p -> min_p`) and runs sequential SpecInfer/Sequoia without-replacement
+    verification.
+  - **`O(K)` register exact residual (zero `p[V]` mutation)**: Because
+    `q_rem(v) == 0` for all `v ∉ S_K`, outside probabilities only scale
+    uniformly by `1 / Z`. Maintain `p[V]` strictly read-only in HBM and track
+    only `K + 1` floats in registers: `p_topK_rem[0..K-1]` plus
+    `inv_outside_scale` (initially `1.0`, updated as `inv_outside_scale /= Z`,
+    with `outside_mass = 1 - sum_{i in S_K} p_topK_rem[i]`). On acceptance, skip
+    `p[V]` entirely; only if all siblings reject, run a single read-only pass
+    over `p[V]` (using `p_topK_rem` inside `S_K` and `p[v] * inv_outside_scale`
+    outside) to draw the exact unbiased residual token.
+  - **Two critical engineering rules**:
+    1. *Decouple tree-shape scoring from temperature*: always prune/allocate tree
+       topology using unscaled `T = 1` probabilities (temperature scaling
+       over-sharpens Top-1 and collapses low-temp trees into chains), and keep
+       siblings as a contiguous without-replacement prefix.
+    2. *Low-entropy dynamic gate*: bypass Top-K rejection sampling on greedy
+       (`T = 0`) or ultra-low-entropy roots (small `1 - q_max`) to avoid
+       microsecond overhead; verify `T > 0` unbiasedness with adversarial
+       $\chi^2$ distribution tests.
 
 ---
 
@@ -92,6 +117,10 @@ Choose the verification paradigm from first principles:
 ### 1. Minimal-Edit Target Tree Verification
 Keep row-independent ops (linear GEMM/GEMV, MoE, norms, `lm_head`, sampling)
 untouched. Only sequence-dependent ops need tree awareness:
+- **Ultra-compact bit-packed topology**: Pack `parent[0..M-1]` into a single
+  register word when `M` is small (e.g., `8 × 3 = 24 bit` in one `uint32` for
+  `M = 8`) alongside per-slot bitmask `tree_mask[M]` inside CUDA Graph device
+  buffers — zero host sync and zero extra graph shape variants.
 - **Physical-slot / logical-RoPE decoupling**: Write tree nodes to disjoint
   physical KV slots (`P + 0..M-1`) while feeding logical `tree_positions =
   P + depth[i]` to RoPE, applying the ancestor `tree_mask` only on the tail
