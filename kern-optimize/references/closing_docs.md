@@ -16,10 +16,12 @@ orthogonal documents** under `.kern/optimize/` (gitignored):
    `roofline.md`, detailed time/token/stall telemetry in `trace.md`, and full
    pitfall write-ups in `pitfalls.md`. `report.md` cites only headline KPIs and
    links to the sibling docs.
-2. **Concise, Technical, Zero AI Fluff**: Write in the user's conversation
-   language. Lead with tables, exact file paths, commit SHAs, commands, and
-   measured numbers. Avoid filler transitions, generic praise, or awkward
-   translated phrasing.
+2. **Concise Technical English by Default, Zero AI Fluff**: Default to concise
+   technical English (matching `kern`, `kern-skills`, and `trace_raw.md` so
+   pitfalls promote cleanly into upstream PRs/skills with lower token cost),
+   unless the user explicitly requests another language. Lead with tables, exact
+   file paths, commit SHAs, commands, and measured numbers. Avoid filler
+   transitions, generic praise, or awkward translated phrasing.
 3. **Storage Boundary (`.kern/` vs `results/`)**:
    - `.kern/optimize/`: `report.md`, `roofline.md`, `pitfalls.md`, `trace.md`,
      `bundles/`, `logs/`, and full raw CUPTI `kern bench` JSONs (gitignored).
